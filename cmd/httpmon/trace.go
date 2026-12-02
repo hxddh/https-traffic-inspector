@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
 	"math"
 	"net/http/httptrace"
 	"strings"
@@ -189,30 +192,82 @@ func (ut *upstreamTrace) finish(reqStart time.Time, headDur, totalDur time.Durat
 		ci.TLSVersion = tls.VersionName(cs.Version)
 		ci.CipherSuite = tls.CipherSuiteName(cs.CipherSuite)
 		ci.ALPN = cs.NegotiatedProtocol
-		if len(cs.PeerCertificates) > 0 {
-			fillCertInfo(ci, cs.PeerCertificates[0], reqStart)
-		}
+		fillCertInfo(ci, cs.PeerCertificates, reqStart)
 	}
 	return timings, ci
 }
 
-func fillCertInfo(ci *exchange.ConnInfo, cert *x509.Certificate, now time.Time) {
-	if cert == nil {
+// Bounds on what one record keeps of a certificate, so a server presenting
+// an unusually long chain or SAN list cannot bloat every exchange.
+const (
+	maxCertSANs  = 20
+	maxCertChain = 8
+)
+
+// fillCertInfo describes the presented chain: the leaf's subject, issuer,
+// validity and SANs, and -- when the server sent intermediates too -- one
+// subject/issuer pair per certificate, leaf first.
+func fillCertInfo(ci *exchange.ConnInfo, chain []*x509.Certificate, now time.Time) {
+	if len(chain) == 0 || chain[0] == nil {
 		return
 	}
-	subj := cert.Subject.CommonName
-	if subj == "" && len(cert.DNSNames) > 0 {
-		subj = cert.DNSNames[0]
-	}
-	ci.CertSubject = subj
-	iss := cert.Issuer.CommonName
-	if iss == "" && len(cert.Issuer.Organization) > 0 {
-		iss = strings.Join(cert.Issuer.Organization, ", ")
-	}
-	ci.CertIssuer = iss
+	cert := chain[0]
+	ci.CertSubject = certName(cert.Subject, cert.DNSNames)
+	ci.CertIssuer = certName(cert.Issuer, nil)
 	if now.IsZero() {
 		now = time.Now()
 	}
 	days := int(math.Floor(cert.NotAfter.Sub(now).Hours() / 24))
 	ci.CertDaysLeft = &days
+	ci.CertNotBefore = cert.NotBefore.UTC().Format(time.RFC3339)
+	ci.CertNotAfter = cert.NotAfter.UTC().Format(time.RFC3339)
+	ci.CertSANs = nil
+	ci.CertSANs = append(ci.CertSANs, cert.DNSNames...)
+	for _, ip := range cert.IPAddresses {
+		ci.CertSANs = append(ci.CertSANs, ip.String())
+	}
+	if len(ci.CertSANs) > maxCertSANs {
+		ci.CertSANs = append(ci.CertSANs[:maxCertSANs], fmt.Sprintf("…(+%d more)", len(ci.CertSANs)-maxCertSANs))
+	}
+	ci.CertChain = nil
+	if len(chain) > 1 {
+		for i, c := range chain {
+			if i == maxCertChain || c == nil {
+				break
+			}
+			ci.CertChain = append(ci.CertChain, exchange.CertRef{
+				Subject: certName(c.Subject, c.DNSNames),
+				Issuer:  certName(c.Issuer, nil),
+			})
+		}
+	}
+}
+
+// certName is a certificate name's common name, falling back to the first
+// DNS name (for a leaf) and then to its organization.
+func certName(n pkix.Name, dnsNames []string) string {
+	if n.CommonName != "" {
+		return n.CommonName
+	}
+	if len(dnsNames) > 0 {
+		return dnsNames[0]
+	}
+	if len(n.Organization) > 0 {
+		return strings.Join(n.Organization, ", ")
+	}
+	return ""
+}
+
+// failedCertConn describes the chain a server presented when the exchange
+// failed because that chain did not verify, so a missing intermediate or an
+// untrusted root is visible on the failed exchange. It returns nil for any
+// other failure.
+func failedCertConn(err error, now time.Time) *exchange.ConnInfo {
+	var cve *tls.CertificateVerificationError
+	if !errors.As(err, &cve) || len(cve.UnverifiedCertificates) == 0 {
+		return nil
+	}
+	ci := &exchange.ConnInfo{}
+	fillCertInfo(ci, cve.UnverifiedCertificates, now)
+	return ci
 }

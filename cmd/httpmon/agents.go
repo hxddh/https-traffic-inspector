@@ -171,7 +171,18 @@ var exchangeSchema = `{
         "cipher_suite": {"type": "string"},
         "cert_subject": {"type": "string"},
         "cert_issuer": {"type": "string"},
-        "cert_days_left": {"type": "integer"}
+        "cert_days_left": {"type": "integer"},
+        "cert_not_before": {"type": "string", "format": "date-time"},
+        "cert_not_after": {"type": "string", "format": "date-time"},
+        "cert_sans": {"type": "array", "items": {"type": "string"}, "description": "Leaf subject alternative names (DNS names and IPs)."},
+        "cert_chain": {
+          "type": "array",
+          "description": "Chain as presented by the server, leaf first; also set on a tls_verify failure.",
+          "items": {
+            "type": "object",
+            "properties": {"subject": {"type": "string"}, "issuer": {"type": "string"}}
+          }
+        }
       }
     },
     "request": {"$ref": "#/$defs/message"},

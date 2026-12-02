@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.1.0] - 2026-12-02
+
+### Added
+
+- **The upstream certificate chain is recorded, including when it fails
+  verification.** `conn` gains `cert_sans`, `cert_not_before`,
+  `cert_not_after` and `cert_chain` (subject/issuer per certificate as the
+  server presented it, leaf first). On a `tls_verify` failure the exchange
+  now keeps the presented chain instead of no `conn` at all, so a missing
+  intermediate, an untrusted root, a hostname not in the SANs or a
+  not-yet-valid certificate can be told apart. `query --id` shows the SANs,
+  validity window and chain, marking an issuer the server did not send. SAN
+  and chain lengths are capped per record.
+
 ## [5.0.2] - 2026-12-02
 
 Fixes two capability regressions introduced in 5.0.1, caught in review.

@@ -279,7 +279,7 @@ func onResponseBody(reqID int, f *responseFacts, v bodyView) {
 func logFailure(reqID int, f *requestFacts, err error) {
 	dur := requestDuration(reqID)
 	info := exchange.Describe(err, f.rawURL)
-	captures.addFailure(reqID, info, dur)
+	captures.addFailure(reqID, info, dur, failedCertConn(err, f.startTime))
 	currentSink().failed(reqID, f, info, dur)
 }
 

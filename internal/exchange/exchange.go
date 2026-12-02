@@ -93,6 +93,22 @@ type ConnInfo struct {
 	CertSubject  string `json:"cert_subject,omitempty"`
 	CertIssuer   string `json:"cert_issuer,omitempty"`
 	CertDaysLeft *int   `json:"cert_days_left,omitempty"`
+	// CertNotBefore and CertNotAfter are the leaf's validity window (RFC 3339).
+	CertNotBefore string `json:"cert_not_before,omitempty"`
+	CertNotAfter  string `json:"cert_not_after,omitempty"`
+	// CertSANs are the leaf's subject alternative names (DNS names and IPs).
+	CertSANs []string `json:"cert_sans,omitempty"`
+	// CertChain is the chain as the server presented it, leaf first; set
+	// when the server sent more than the leaf. When verification fails it
+	// is still recorded, so a missing intermediate or an untrusted root can
+	// be told apart.
+	CertChain []CertRef `json:"cert_chain,omitempty"`
+}
+
+// CertRef names one certificate of a presented chain.
+type CertRef struct {
+	Subject string `json:"subject"`
+	Issuer  string `json:"issuer"`
 }
 
 // TunnelInfo describes a non-HTTP CONNECT tunnel relayed without inspection.

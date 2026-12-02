@@ -72,6 +72,7 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 	}
 	if rs.err != nil {
 		e.Error = rs.err
+		e.Conn = rs.failConn
 		e.Meta = exchange.ExtractMeta(r.facts.method, r.facts.headers, nil, 0, r.facts.startTime, gqlOp)
 		return e
 	}

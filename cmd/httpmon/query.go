@@ -685,36 +685,79 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 		fmt.Fprintf(&b, "Timing: %s\n", strings.Join(parts, " · "))
 	}
 	if c := e.Conn; c != nil {
-		reuse := "new"
-		if c.Reused {
-			reuse = "reused"
-		}
-		head := reuse
-		if c.ID > 0 {
-			head = fmt.Sprintf("#%d (%s)", c.ID, reuse)
-		}
-		if c.RemoteAddr != "" {
-			head += " → " + textsafe.Line(c.RemoteAddr)
-		}
-		parts := []string{head}
-		if c.TLSVersion != "" {
-			tlsDesc := textsafe.Line(c.TLSVersion)
-			if c.ALPN != "" {
-				tlsDesc += " (" + textsafe.Line(c.ALPN) + ")"
-			}
-			parts = append(parts, tlsDesc)
-		}
+		certDesc := ""
 		if c.CertSubject != "" || c.CertIssuer != "" {
-			certDesc := "cert " + textsafe.Line(c.CertSubject)
+			certDesc = "cert " + textsafe.Line(c.CertSubject)
 			if c.CertIssuer != "" {
 				certDesc += " by " + textsafe.Line(c.CertIssuer)
 			}
 			if c.CertDaysLeft != nil {
 				certDesc += fmt.Sprintf(" (%dd left)", *c.CertDaysLeft)
 			}
-			parts = append(parts, certDesc)
 		}
-		fmt.Fprintf(&b, "Connection: %s\n", strings.Join(parts, " · "))
+		if c.ID > 0 || c.RemoteAddr != "" || c.TLSVersion != "" {
+			reuse := "new"
+			if c.Reused {
+				reuse = "reused"
+			}
+			head := reuse
+			if c.ID > 0 {
+				head = fmt.Sprintf("#%d (%s)", c.ID, reuse)
+			}
+			if c.RemoteAddr != "" {
+				head += " → " + textsafe.Line(c.RemoteAddr)
+			}
+			parts := []string{head}
+			if c.TLSVersion != "" {
+				tlsDesc := textsafe.Line(c.TLSVersion)
+				if c.ALPN != "" {
+					tlsDesc += " (" + textsafe.Line(c.ALPN) + ")"
+				}
+				parts = append(parts, tlsDesc)
+			}
+			if certDesc != "" {
+				parts = append(parts, certDesc)
+			}
+			fmt.Fprintf(&b, "Connection: %s\n", strings.Join(parts, " · "))
+		} else if certDesc != "" {
+			// A failed exchange keeps only what the server presented.
+			fmt.Fprintf(&b, "Certificate presented: %s\n", certDesc)
+		}
+		if len(c.CertSANs) > 0 {
+			sans := make([]string, len(c.CertSANs))
+			for i, n := range c.CertSANs {
+				sans[i] = textsafe.Line(n)
+			}
+			fmt.Fprintf(&b, "  SANs: %s\n", strings.Join(sans, ", "))
+		}
+		if c.CertNotBefore != "" || c.CertNotAfter != "" {
+			fmt.Fprintf(&b, "  Valid: %s → %s\n", textsafe.Line(c.CertNotBefore), textsafe.Line(c.CertNotAfter))
+		}
+		// The chain as presented, each certificate followed by its issuer.
+		// An issuer the server did not send is marked: normal for the root,
+		// a missing intermediate otherwise.
+		switch {
+		case len(c.CertChain) > 1:
+			// Presented certificates are not assumed to issue one another:
+			// each one's issuer is compared with the next presented subject,
+			// so an intermediate left out between them shows as a gap.
+			var links []string
+			for i, r := range c.CertChain {
+				links = append(links, textsafe.Line(r.Subject))
+				if r.Issuer == "" || r.Issuer == r.Subject {
+					continue // self-signed: nothing above it
+				}
+				if i+1 < len(c.CertChain) && c.CertChain[i+1].Subject == r.Issuer {
+					continue // its issuer is the next certificate sent
+				}
+				links = append(links, textsafe.Line(r.Issuer)+" (not sent)")
+			}
+			fmt.Fprintf(&b, "  Chain: %s\n", strings.Join(links, " → "))
+		case c.CertNotBefore != "" && c.CertIssuer != "" && c.CertIssuer != c.CertSubject:
+			// Recorded by a version that keeps the chain, and only the leaf
+			// was sent.
+			fmt.Fprintf(&b, "  Chain: %s → %s (not sent)\n", textsafe.Line(c.CertSubject), textsafe.Line(c.CertIssuer))
+		}
 	}
 	if cs := e.Cause; cs != nil {
 		var parts []string
