@@ -4,6 +4,48 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.1] - 2026-12-02
+
+Hardening and correctness fixes found reviewing 5.0.0. No new flags or
+subcommands, and no change to normal behaviour; every fix is covered by a
+regression test.
+
+### Security
+
+- **A remote response could crash or over-allocate the inspector while its
+  body was being captured.** A small compressed body of deeply nested JSON
+  could overflow the goroutine stack and exit the process; JSON parse depth is
+  now bounded and such a body is shown as text instead of crashing. A tiny
+  `zstd` frame declaring a huge content size could make the decoder
+  pre-allocate hundreds of MB; the decoder's memory is now bounded to the
+  capture limit, which never changed what was rendered.
+- **`--redact` and the default masking missed some credentials.** `X-Auth-Key`,
+  `X-Client-Secret` and similar headers are now masked, URL-valued headers
+  (`Referer`, `Location`) have their credential parts masked via the URL
+  masker, and a token placed where a URL username goes is masked. All remain
+  visible with `--show-secrets`.
+
+### Fixed
+
+- **Over-long JSON object keys and numbers** are now clipped to `--max-body`
+  like other values, and a large JSON body is no longer fully re-serialised
+  just to decide it needs shortening (identical output, less work).
+- **A corrupt, gapped or stale session index** no longer returns wrong or
+  invisible exchanges, and a bad index entry no longer panics a query: the
+  index is validated on load and rebuilt from the records when inconsistent.
+- **A rejected WebSocket upgrade (a non-101 handshake response) keeps its
+  response body**, which the client previously received empty and which was
+  not recorded. The successful 101 splice path is unchanged.
+- **Command-line rules override config-file rules** for `--mock`, `--fault`
+  and `--map`, as the documentation states, instead of a project
+  `.httpmon.toml` silently winning for the same pattern.
+- **A `://` inside a rule pattern's query value** is no longer mistaken for a
+  scheme and retargeted to the host in that query.
+- **A rule pattern that spells out a default port** (`host:443`, `host:80`)
+  now matches the default-port host instead of never matching.
+- **Response header rules apply to `mock` and `mock-from` responses**, not
+  only to forwarded ones, matching how they were already labelled.
+
 ## [5.0.0] - 2026-11-20
 
 Turns httpmon from a flat packet logger into a zero-config causal and
