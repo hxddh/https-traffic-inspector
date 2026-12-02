@@ -101,18 +101,22 @@ func decodeLayer(enc string, data []byte, limit int) ([]byte, bool, error) {
 		return readTolerant(brotli.NewReader(bytes.NewReader(data)), limit)
 
 	case "zstd":
-		// Bound the decoder's memory to just above the output limit. A zstd
-		// frame header can declare a huge content/window size, and the decoder
-		// would otherwise pre-allocate a buffer that large from only a few
-		// bytes on the wire (hundreds of MB from a ~20-byte frame). Since we
-		// never keep more than `limit` decoded bytes anyway, capping memory
-		// here changes nothing we would have rendered while refusing the
-		// amplified allocation. The +1MiB of slack keeps a body whose declared
-		// size sits exactly at the limit decodable, and comfortably exceeds the
-		// window sizes used for web content.
+		// Bound the decoder's memory so a zstd frame header declaring a huge
+		// content/window size cannot make it pre-allocate hundreds of MB from a
+		// few bytes on the wire. The bound is the largest amount we would ever
+		// decode — MaxDecompressed, or a larger caller limit — not the output
+		// prefix `limit`, which can be as small as the display budget (~1KB):
+		// tying it to that would reject an ordinary multi-hundred-KB response
+		// outright instead of showing its readable prefix. Legitimate bodies
+		// up to the ceiling still decode; only an amplified frame is refused.
+		// The +1MiB of slack avoids rejecting a body sized exactly at it.
+		base := MaxDecompressed
+		if limit > base {
+			base = limit
+		}
 		maxMem := uint64(1 << 20)
-		if limit > 0 {
-			maxMem += uint64(limit)
+		if base > 0 {
+			maxMem += uint64(base)
 		}
 		zr, err := zstd.NewReader(bytes.NewReader(data), zstd.WithDecoderMaxMemory(maxMem))
 		if err != nil {
