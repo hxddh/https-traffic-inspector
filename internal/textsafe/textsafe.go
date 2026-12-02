@@ -115,6 +115,20 @@ var sensitiveHeaders = map[string]bool{
 	"x-goog-api-key":       true,
 	"x-vault-token":        true,
 	"private-token":        true,
+	"x-auth-key":           true,
+	"x-client-secret":      true,
+	"x-secret-key":         true,
+	"x-api-secret":         true,
+}
+
+// urlValuedHeaders hold a URL as their value. They are not masked wholesale —
+// that would hide a useful referrer or redirect target — but run through
+// MaskURL so a credential sitting in the URL's query or userinfo is masked
+// while the rest stays readable.
+var urlValuedHeaders = map[string]bool{
+	"referer":          true,
+	"location":         true,
+	"content-location": true,
 }
 
 // sensitiveQueryParams carry credentials in URLs: OAuth tokens, API keys and
@@ -193,15 +207,22 @@ func maskPair(p string) string {
 func MaskHeaders(h http.Header) http.Header {
 	out := make(http.Header, len(h))
 	for k, vs := range h {
-		if !IsSensitiveHeader(k) {
+		switch {
+		case IsSensitiveHeader(k):
+			m := make([]string, len(vs))
+			for i, v := range vs {
+				m[i] = MaskHeaderValue(k, v)
+			}
+			out[k] = m
+		case urlValuedHeaders[strings.ToLower(k)]:
+			m := make([]string, len(vs))
+			for i, v := range vs {
+				m[i] = MaskURL(v)
+			}
+			out[k] = m
+		default:
 			out[k] = vs
-			continue
 		}
-		m := make([]string, len(vs))
-		for i, v := range vs {
-			m[i] = MaskHeaderValue(k, v)
-		}
-		out[k] = m
 	}
 	return out
 }
@@ -219,6 +240,10 @@ func MaskURL(raw string) string {
 		if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
 			if user, _, hasPass := strings.Cut(rest[:at], ":"); hasPass {
 				out = out[:i+3] + user + ":…" + rest[at:]
+			} else {
+				// No password, so the userinfo is a single value — commonly a
+				// token or API key placed where a username goes. Mask it too.
+				out = out[:i+3] + "…" + rest[at:]
 			}
 		}
 	}

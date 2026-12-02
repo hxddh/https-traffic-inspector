@@ -149,9 +149,13 @@ func (o *captureOptions) apply(name string) error {
 			return fmt.Errorf("--ca-dir: %w", err)
 		}
 	}
-	rs, err := rules.NewSet(append(append([]string(nil), o.cfg.Mock...), o.mock...),
-		append(append([]string(nil), o.cfg.Fault...), o.fault...),
-		append(append([]string(nil), o.cfg.Map...), o.mapRules...),
+	// Command-line flags override config files (README). For mock, fault and
+	// map the first matching rule wins, so the CLI rules go first. Header rules
+	// instead all apply in order and the last write wins, so there the CLI
+	// rules go last; both orderings give the CLI the final say.
+	rs, err := rules.NewSet(append(append([]string(nil), o.mock...), o.cfg.Mock...),
+		append(append([]string(nil), o.fault...), o.cfg.Fault...),
+		append(append([]string(nil), o.mapRules...), o.cfg.Map...),
 		append(append([]string(nil), o.cfg.Header...), o.headerRules...)...)
 	if err != nil {
 		return err
