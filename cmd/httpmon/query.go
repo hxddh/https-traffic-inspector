@@ -738,15 +738,21 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 		// a missing intermediate otherwise.
 		switch {
 		case len(c.CertChain) > 1:
-			links := make([]string, len(c.CertChain))
+			// Presented certificates are not assumed to issue one another:
+			// each one's issuer is compared with the next presented subject,
+			// so an intermediate left out between them shows as a gap.
+			var links []string
 			for i, r := range c.CertChain {
-				links[i] = textsafe.Line(r.Subject)
+				links = append(links, textsafe.Line(r.Subject))
+				if r.Issuer == "" || r.Issuer == r.Subject {
+					continue // self-signed: nothing above it
+				}
+				if i+1 < len(c.CertChain) && c.CertChain[i+1].Subject == r.Issuer {
+					continue // its issuer is the next certificate sent
+				}
+				links = append(links, textsafe.Line(r.Issuer)+" (not sent)")
 			}
-			chain := strings.Join(links, " → ")
-			if last := c.CertChain[len(c.CertChain)-1]; last.Issuer != "" && last.Issuer != last.Subject {
-				chain += " → " + textsafe.Line(last.Issuer) + " (not sent)"
-			}
-			fmt.Fprintf(&b, "  Chain: %s\n", chain)
+			fmt.Fprintf(&b, "  Chain: %s\n", strings.Join(links, " → "))
 		case c.CertNotBefore != "" && c.CertIssuer != "" && c.CertIssuer != c.CertSubject:
 			// Recorded by a version that keeps the chain, and only the leaf
 			// was sent.

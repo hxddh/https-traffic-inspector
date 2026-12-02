@@ -141,3 +141,22 @@ func TestXRay_ShowsPresentedChain(t *testing.T) {
 		t.Errorf("leaf-only chain not described:\n%s", out)
 	}
 }
+
+// Review finding: when the server sends the leaf and the root but omits the
+// intermediate, the view must not read as a complete chain. Each certificate's
+// issuer is compared with the next presented subject, and a gap is marked.
+func TestXRay_MarksMissingIntermediateBetweenPresented(t *testing.T) {
+	days := 30
+	e := &exchange.Exchange{Conn: &exchange.ConnInfo{
+		ID: 1, RemoteAddr: "127.0.0.1:443", TLSVersion: "TLS 1.3",
+		CertSubject: "leaf.test", CertIssuer: "Test Intermediate", CertDaysLeft: &days,
+		CertNotBefore: "2026-01-02T03:04:05Z", CertNotAfter: "2027-01-02T03:04:05Z",
+		CertChain: []exchange.CertRef{
+			{Subject: "leaf.test", Issuer: "Test Intermediate"},
+			{Subject: "Test Root", Issuer: "Test Root"}, // self-signed root, intermediate omitted
+		}}}
+	out := formatExchangeXRay(e)
+	if want := "Chain: leaf.test → Test Intermediate (not sent) → Test Root"; !strings.Contains(out, want) {
+		t.Errorf("missing intermediate not marked; want %q in:\n%s", want, out)
+	}
+}
