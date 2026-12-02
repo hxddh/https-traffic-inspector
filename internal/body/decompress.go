@@ -110,7 +110,10 @@ func decodeLayer(enc string, data []byte, limit int) ([]byte, bool, error) {
 		// amplified allocation. The +1MiB of slack keeps a body whose declared
 		// size sits exactly at the limit decodable, and comfortably exceeds the
 		// window sizes used for web content.
-		maxMem := uint64(limit) + (1 << 20)
+		maxMem := uint64(1 << 20)
+		if limit > 0 {
+			maxMem += uint64(limit)
+		}
 		zr, err := zstd.NewReader(bytes.NewReader(data), zstd.WithDecoderMaxMemory(maxMem))
 		if err != nil {
 			return nil, false, err

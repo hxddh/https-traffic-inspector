@@ -61,13 +61,12 @@ func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, cl
 		sample := &cappedBuffer{limit: captureMaxBody}
 		rawBody := resp.Body
 		resp.Body = io.NopCloser(io.TeeReader(rawBody, sample))
-		writeErr := resp.Write(clientW)
-		rawBody.Close() //nolint:errcheck
-		clientW.Flush() //nolint:errcheck
+		resp.Write(clientW) //nolint:errcheck // client may have gone; nothing to do
+		rawBody.Close()     //nolint:errcheck
+		clientW.Flush()     //nolint:errcheck
 		if reqID > 0 {
 			observeHandshake(reqID, resp, sample.view())
 		}
-		_ = writeErr
 		return
 	}
 
