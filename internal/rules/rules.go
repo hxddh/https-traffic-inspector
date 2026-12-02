@@ -223,6 +223,11 @@ func (r *Rule) parseMatch(lhs string) error {
 		}
 	}
 	host, path, _ := strings.Cut(pat, "/")
+	// A request's host has its default port stripped before matching (":443"
+	// for https, ":80" for http), so a pattern that spells the default port
+	// out — "host:443" — would otherwise never match. Strip it here too, so
+	// such a pattern matches the default-port host as written.
+	host = stripDefaultPort(host)
 	re := "^" + glob(strings.ToLower(host)) + "/" + glob(path) + "$"
 	m, err := regexp.Compile(re)
 	if err != nil {
@@ -230,6 +235,18 @@ func (r *Rule) parseMatch(lhs string) error {
 	}
 	r.match = m
 	return nil
+}
+
+// stripDefaultPort removes a trailing default HTTP(S) port from a pattern's
+// host, mirroring what the proxy does to a request host before matching.
+func stripDefaultPort(host string) string {
+	if s := strings.TrimSuffix(host, ":443"); s != host {
+		return s
+	}
+	if s := strings.TrimSuffix(host, ":80"); s != host {
+		return s
+	}
+	return host
 }
 
 // isScheme reports whether s is a valid URL scheme (letter, then letters,
