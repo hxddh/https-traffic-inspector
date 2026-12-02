@@ -223,12 +223,7 @@ func (r *Rule) parseMatch(lhs string) error {
 		}
 	}
 	host, path, _ := strings.Cut(pat, "/")
-	// A request's host has its default port stripped before matching (":443"
-	// for https, ":80" for http), so a pattern that spells the default port
-	// out — "host:443" — would otherwise never match. Strip it here too, so
-	// such a pattern matches the default-port host as written.
-	host = stripDefaultPort(host)
-	re := "^" + glob(strings.ToLower(host)) + "/" + glob(path) + "$"
+	re := "^" + hostPattern(strings.ToLower(host)) + "/" + glob(path) + "$"
 	m, err := regexp.Compile(re)
 	if err != nil {
 		return err
@@ -237,16 +232,21 @@ func (r *Rule) parseMatch(lhs string) error {
 	return nil
 }
 
-// stripDefaultPort removes a trailing default HTTP(S) port from a pattern's
-// host, mirroring what the proxy does to a request host before matching.
-func stripDefaultPort(host string) string {
-	if s := strings.TrimSuffix(host, ":443"); s != host {
-		return s
+// hostPattern builds the host part of the match regex. A request's default
+// port is stripped before matching, but only for its own scheme (":443" for
+// https, ":80" for http), so the port may or may not be present in the host
+// that reaches the matcher: an "https://h:80" request keeps ":80", an
+// "http://h:80" request does not. So a pattern that spells out a default port
+// makes that port optional — "h:443" matches both "h" (the https default,
+// stripped) and "h:443" (an http request to 443, kept) — instead of matching
+// only one of them. A non-default port stays required.
+func hostPattern(host string) string {
+	for _, port := range []string{":443", ":80"} {
+		if base, ok := strings.CutSuffix(host, port); ok {
+			return glob(base) + "(" + port + ")?"
+		}
 	}
-	if s := strings.TrimSuffix(host, ":80"); s != host {
-		return s
-	}
-	return host
+	return glob(host)
 }
 
 // isScheme reports whether s is a valid URL scheme (letter, then letters,

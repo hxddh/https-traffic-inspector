@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.2] - 2026-12-02
+
+Fixes two capability regressions introduced in 5.0.1, caught in review.
+
+### Fixed
+
+- **A rule pattern that spells out a default port** (`host:443`, `host:80`)
+  again matches a request that keeps that port because it is non-default for
+  the request's scheme — `https://host:80` or `http://host:443` — as it did
+  before 5.0.1, while also matching the default-port host added in 5.0.1. The
+  port is now optional in the match rather than stripped.
+- **A legitimate larger `zstd` response is shown again in the live stream.**
+  5.0.1 tied the zstd decoder's memory bound to the output-prefix limit, so
+  with the default `--max-body` a response declaring more than about 1 MB
+  decoded was refused outright instead of showing its readable prefix. The
+  bound now follows the real decode ceiling, so ordinary responses up to the
+  10 MB cap still decode while an amplified frame is still refused.
+
 ## [5.0.1] - 2026-12-02
 
 Hardening and correctness fixes found reviewing 5.0.0. No new flags or

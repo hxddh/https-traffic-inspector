@@ -114,3 +114,39 @@ func TestTruncateJSON_EstimatorKeepsSmallUnchanged(t *testing.T) {
 		t.Fatalf("small value changed: %s", b)
 	}
 }
+
+// Regression (Codex P2): the zstd memory bound must not be tied to a small
+// output-prefix limit, or an ordinary larger response is rejected outright
+// instead of showing its readable prefix. A legit 2 MiB body must still decode
+// its prefix with a tiny display limit, while the amplified frame stays refused.
+func TestDecompressZstd_LegitLargeDecodesPrefixWithSmallLimit(t *testing.T) {
+	src := make([]byte, 2<<20)
+	for i := range src {
+		src[i] = byte('a' + i%26)
+	}
+	enc, _ := zstd.NewWriter(nil)
+	frame := enc.EncodeAll(src, nil)
+	enc.Close()
+
+	// Display path: small output limit.
+	res, err := DecompressLimit("zstd", frame, 1004)
+	if err != nil {
+		t.Fatalf("legit 2MiB zstd body should decode its prefix, got err=%v", err)
+	}
+	if len(res.Data) == 0 || !res.Truncated {
+		t.Fatalf("want a non-empty truncated prefix, got %d bytes truncated=%v", len(res.Data), res.Truncated)
+	}
+	if !bytes.Equal(res.Data, src[:len(res.Data)]) {
+		t.Fatal("decoded prefix does not match the original bytes")
+	}
+	// The amplification frame (tiny wire, huge declared size) is still refused.
+	huge := []byte{0x28, 0xB5, 0x2F, 0xFD, 0xE0}
+	for i := 0; i < 8; i++ {
+		huge = append(huge, byte(uint64(512<<20)>>(8*i)))
+	}
+	hdr := uint32(2)<<3 | 0x1
+	huge = append(huge, byte(hdr), byte(hdr>>8), byte(hdr>>16), 'h', 'i')
+	if _, err := DecompressLimit("zstd", huge, 1004); err == nil {
+		t.Fatal("a frame declaring 512MiB must still be refused")
+	}
+}
