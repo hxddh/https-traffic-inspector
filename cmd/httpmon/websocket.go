@@ -50,11 +50,32 @@ func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, cl
 		fail(err)
 		return
 	}
+
+	// A server that rejects the upgrade (401, 403, 426, 200, …) replies with a
+	// normal HTTP response that carries a body — often the reason it refused.
+	// That body must reach the client intact and be recorded, so handle it
+	// before the raw splice path, which only applies to a successful 101.
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		// Forward the exact body to the client via resp.Write while teeing a
+		// bounded prefix for the record. resp.Write handles all framing.
+		sample := &cappedBuffer{limit: captureMaxBody}
+		rawBody := resp.Body
+		resp.Body = io.NopCloser(io.TeeReader(rawBody, sample))
+		writeErr := resp.Write(clientW)
+		rawBody.Close() //nolint:errcheck
+		clientW.Flush() //nolint:errcheck
+		if reqID > 0 {
+			observeHandshake(reqID, resp, sample.view())
+		}
+		_ = writeErr
+		return
+	}
+
 	resp.Body.Close() //nolint:errcheck
 
 	var obs *wsObserver
 	if reqID > 0 {
-		obs = observeHandshake(reqID, resp)
+		obs = observeHandshake(reqID, resp, bodyView{})
 	}
 
 	if err := resp.Write(clientW); err != nil {
@@ -63,10 +84,6 @@ func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, cl
 	}
 	if err := clientW.Flush(); err != nil {
 		obs.close()
-		return
-	}
-
-	if resp.StatusCode != http.StatusSwitchingProtocols {
 		return
 	}
 
@@ -117,7 +134,7 @@ const maxWSRecorded = 1000
 
 // observeHandshake reports the upgrade response and, for a 101, returns an
 // observer for the messages that follow.
-func observeHandshake(reqID int, resp *http.Response) *wsObserver {
+func observeHandshake(reqID int, resp *http.Response, respBody bodyView) *wsObserver {
 	f := &responseFacts{
 		status:     resp.StatusCode,
 		statusText: resp.Status,
@@ -128,9 +145,9 @@ func observeHandshake(reqID int, resp *http.Response) *wsObserver {
 	}
 	s := currentSink()
 	s.responseHead(reqID, f)
-	s.responseBody(reqID, f, bodyView{})
+	s.responseBody(reqID, f, respBody)
 	if !f.upgraded {
-		captures.addResponse(reqID, capturedResponse{facts: *f})
+		captures.addResponse(reqID, capturedResponse{facts: *f, body: respBody})
 		return nil
 	}
 
@@ -567,4 +584,34 @@ func (p *wsParser) inflate(data []byte, partial bool) (out []byte, truncated, un
 		out, partial = out[:captureMaxBody], true
 	}
 	return out, partial, false
+}
+
+// cappedBuffer collects up to limit bytes written to it while counting the
+// total, so a bounded prefix of a streamed body can be recorded without
+// buffering the whole thing. Writes always succeed, so it is safe as an
+// io.TeeReader sink alongside forwarding the full body to the client.
+type cappedBuffer struct {
+	buf       []byte
+	limit     int
+	total     int64
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.total += int64(len(p))
+	if room := c.limit - len(c.buf); room > 0 {
+		if room > len(p) {
+			room = len(p)
+		}
+		c.buf = append(c.buf, p[:room]...)
+	}
+	if int64(len(c.buf)) < c.total {
+		c.truncated = true
+	}
+	return len(p), nil
+}
+
+// view turns the collected bytes into a bodyView for recording and display.
+func (c *cappedBuffer) view() bodyView {
+	return bodyView{Raw: c.buf, RawTruncated: c.truncated, Size: c.total}
 }

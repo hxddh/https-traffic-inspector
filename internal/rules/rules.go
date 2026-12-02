@@ -205,8 +205,14 @@ func (r *Rule) parseMatch(lhs string) error {
 		return errors.New("want \"[METHOD] PATTERN\" before =>")
 	}
 	pat := fields[0]
-	if i := strings.Index(pat, "://"); i >= 0 {
-		pat = pat[i+3:]
+	// Strip a leading scheme ("https://host/…" → "host/…"), but only a real
+	// leading scheme: a "://" that appears later, e.g. inside a query value
+	// like "host/x?u=https://other/", must not be treated as one, or the rule
+	// would silently retarget to the host buried in the query.
+	if i := strings.Index(pat, "://"); i > 0 {
+		if before := pat[:i]; !strings.ContainsAny(before, "/?#") && isScheme(before) {
+			pat = pat[i+3:]
+		}
 	}
 	r.hasQuery = strings.Contains(pat, "?")
 	if !strings.Contains(pat, "/") {
@@ -224,6 +230,24 @@ func (r *Rule) parseMatch(lhs string) error {
 	}
 	r.match = m
 	return nil
+}
+
+// isScheme reports whether s is a valid URL scheme (letter, then letters,
+// digits, '+', '-' or '.'), per RFC 3986.
+func isScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // glob turns a * pattern into a regular expression.

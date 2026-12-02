@@ -250,27 +250,45 @@ func loadSegment(sg *segment, persist bool, want func(int) bool, maxID *int) ([]
 			if i := bytes.LastIndexByte(b, '\n'); i < len(b)-1 {
 				b = b[:i+1]
 			}
+			// Records are appended contiguously from offset 0, so a healthy
+			// index describes a gap-free run: each entry starts exactly where
+			// the previous one ended, with a positive length. If an entry
+			// breaks that — a dropped or reordered line, a stale index whose
+			// offsets no longer match the records, a negative or overflowing
+			// length — the index can no longer be trusted to point at the
+			// right bytes, so we discard whatever it gave us and re-index the
+			// whole segment from the records, which are the source of truth.
+			// A valid index is accepted unchanged, so this costs nothing in
+			// the common case while turning silent mis-reads into correct data.
+			var expect int64
+			bad := false
 			for _, line := range bytes.Split(b, []byte{'\n'}) {
 				if len(bytes.TrimSpace(line)) == 0 {
 					continue
 				}
+				id, off, n, ok := parseHead(line)
+				if !ok || off != expect || n <= 0 {
+					bad = true
+					break
+				}
+				expect = off + int64(n)
 				if want != nil {
-					id, off, n, ok := parseHead(line)
-					if !ok {
-						break
-					}
 					*maxID = max(*maxID, id)
-					end = off + int64(n)
+					end = expect
 					if !want(id) {
 						continue
 					}
 				}
 				e, ok := parseEntry(line)
 				if !ok {
-					break // a torn last line: index the rest from the records
+					bad = true
+					break
 				}
 				keep(e)
-				end = e.Off + int64(e.Len)
+				end = expect
+			}
+			if bad {
+				entries, end = nil, 0
 			}
 		}
 	}
@@ -350,6 +368,12 @@ func writeIndex(path string, keep, more []Entry) error {
 // Read reads one exchange's record.
 func (s *Store) Read(e Entry) (*exchange.Exchange, error) {
 	sg := s.segs[e.seg]
+	// A corrupt index could carry a negative or absurd length/offset. Reject
+	// it with an error instead of letting make([]byte, e.Len) panic the whole
+	// query. A valid entry always passes.
+	if e.Len < 0 || e.Off < 0 {
+		return nil, fmt.Errorf("%s: invalid index entry (off=%d len=%d)", sg.path, e.Off, e.Len)
+	}
 	buf := make([]byte, e.Len)
 	sg.mu.Lock()
 	_, err := sg.f.ReadAt(buf, e.Off)
@@ -727,6 +751,9 @@ func parseEntry(line []byte) (Entry, bool) {
 	status, err4 := strconv.Atoi(string(f[4]))
 	dur, err5 := strconv.ParseFloat(string(f[7]), 64)
 	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil {
+		return Entry{}, false
+	}
+	if off < 0 || n < 0 {
 		return Entry{}, false
 	}
 	return Entry{

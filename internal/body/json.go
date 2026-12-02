@@ -80,12 +80,23 @@ func marshalNoEscape(v any) ([]byte, error) {
 	return bytes.TrimRight(b.Bytes(), "\n"), nil
 }
 
+// maxJSONDepth caps how deeply ParseJSON will recurse. Real-world JSON is only
+// a handful of levels deep; this bound is set far above any legitimate payload
+// so normal bodies are unaffected, while a maliciously or accidentally
+// deep-nested body (which could otherwise exhaust the goroutine stack and crash
+// the process) is rejected cleanly. Callers that get the error fall back to
+// rendering the body as text, so its content is still shown.
+const maxJSONDepth = 10000
+
+// ErrJSONTooDeep is returned when a JSON value nests past maxJSONDepth.
+var ErrJSONTooDeep = errors.New("json nested too deeply")
+
 // ParseJSON decodes data, keeping object member order. Numbers are kept as
 // json.Number so they are written back exactly as they came.
 func ParseJSON(data []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	v, err := parseValue(dec)
+	v, err := parseValue(dec, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -95,13 +106,16 @@ func ParseJSON(data []byte) (any, error) {
 	return v, nil
 }
 
-func parseValue(dec *json.Decoder) (any, error) {
+func parseValue(dec *json.Decoder, depth int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
 	switch t := tok.(type) {
 	case json.Delim:
+		if depth >= maxJSONDepth {
+			return nil, ErrJSONTooDeep
+		}
 		switch t {
 		case '{':
 			obj := Object{}
@@ -114,7 +128,7 @@ func parseValue(dec *json.Decoder) (any, error) {
 				if !ok {
 					return nil, fmt.Errorf("object key is %T", kt)
 				}
-				v, err := parseValue(dec)
+				v, err := parseValue(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -127,7 +141,7 @@ func parseValue(dec *json.Decoder) (any, error) {
 		case '[':
 			arr := []any{}
 			for dec.More() {
-				v, err := parseValue(dec)
+				v, err := parseValue(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -161,8 +175,16 @@ var truncLevels = []truncLevel{
 // is summarised. Each cut says what it left out ("…(+37 more items)"). It
 // reports whether anything was cut.
 func TruncateJSON(v any, budget int) (any, bool) {
-	if b, err := marshalNoEscape(v); err == nil && len(b) <= budget {
-		return v, false
+	// Only attempt the exact "does it already fit?" marshal when a cheap,
+	// early-exiting size estimate says the value is small enough to possibly
+	// fit. For a huge value the estimate bails after about budget bytes of
+	// walking, so we skip serializing the whole tree (which, for a multi-MB
+	// body, is pure wasted work and allocation) and go straight to shrinking.
+	// Small values still take the exact path, so their output is unchanged.
+	if estSize(v, budget) <= budget {
+		if b, err := marshalNoEscape(v); err == nil && len(b) <= budget {
+			return v, false
+		}
 	}
 	var out any
 	for _, l := range truncLevels {
@@ -174,12 +196,67 @@ func TruncateJSON(v any, budget int) (any, bool) {
 	return out, true
 }
 
+// estSize approximates the encoded size of v, stopping as soon as the running
+// total passes cap (it then returns cap+1). It never walks more of a large
+// value than it has to, so it is cheap for the huge bodies TruncateJSON needs
+// to recognise quickly. The estimate tracks the real encoding closely enough to
+// gate the exact check above; the exact marshal remains the final arbiter of
+// what fits, so an approximate count here cannot make the output exceed budget.
+func estSize(v any, limit int) int {
+	n := 0
+	var walk func(any)
+	walk = func(v any) {
+		if n > limit {
+			return
+		}
+		switch t := v.(type) {
+		case string:
+			n += len(t) + 2
+		case json.Number:
+			n += len(t)
+		case Object:
+			n += 2
+			for _, m := range t {
+				n += len(m.Key) + 3
+				walk(m.Value)
+				if n > limit {
+					return
+				}
+			}
+		case []any:
+			n += 2
+			for _, e := range t {
+				walk(e)
+				if n > limit {
+					return
+				}
+			}
+		case nil:
+			n += 4
+		case bool:
+			n += 5
+		default:
+			n += 8
+		}
+	}
+	walk(v)
+	if n > limit {
+		return limit + 1
+	}
+	return n
+}
+
 func shrink(v any, l truncLevel, depth int) any {
 	switch t := v.(type) {
 	case string:
-		if n := utf8.RuneCountInString(t); n > l.str {
-			r := []rune(t)
-			return string(r[:l.str]) + fmt.Sprintf("…(+%d chars)", n-l.str)
+		return clipString(t, l.str)
+	case json.Number:
+		// A very long number (hundreds or thousands of digits) would otherwise
+		// pass through untouched and blow past the output budget. Clip it like
+		// a string; the result is rendered as a quoted string, which keeps the
+		// output valid JSON and within budget.
+		if n := utf8.RuneCountInString(string(t)); n > l.str {
+			return clipString(string(t), l.str)
 		}
 		return t
 	case []any:
@@ -209,7 +286,13 @@ func shrink(v any, l truncLevel, depth int) any {
 		}
 		out := make(Object, 0, keep+1)
 		for _, m := range t[:keep] {
-			out = append(out, Member{m.Key, shrink(m.Value, l, depth+1)})
+			// Clip an over-long key too, so a single huge key cannot blow the
+			// budget; the shape (a member with that value) is preserved.
+			key := m.Key
+			if utf8.RuneCountInString(key) > l.str {
+				key = clipString(key, l.str)
+			}
+			out = append(out, Member{key, shrink(m.Value, l, depth+1)})
 		}
 		if len(t) > keep {
 			out = append(out, Member{"…", fmt.Sprintf("+%d more keys", len(t)-keep)})
@@ -217,6 +300,16 @@ func shrink(v any, l truncLevel, depth int) any {
 		return out
 	}
 	return v
+}
+
+// clipString shortens s to at most max runes, appending a note of how many
+// runes were dropped. A string already within max is returned unchanged.
+func clipString(s string, max int) string {
+	if n := utf8.RuneCountInString(s); n > max {
+		r := []rune(s)
+		return string(r[:max]) + fmt.Sprintf("…(+%d chars)", n-max)
+	}
+	return s
 }
 
 // ErrorHint finds a short error description in a JSON error body, from the
