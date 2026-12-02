@@ -107,6 +107,10 @@ func applyRules(w http.ResponseWriter, req *http.Request, host string, reqID int
 		if m.ContentType != "" {
 			h.Set("Content-Type", m.ContentType)
 		}
+		// Response header rules apply to a mock's response too, just as they do
+		// to a forwarded one; otherwise they would be labelled as applied but
+		// have no effect.
+		applyHeaderRules(out.headers, "response", h)
 		serveSynthetic(w, req, reqID, facts, m.Status, h, m.Body)
 		out.done = true
 		return out
@@ -114,6 +118,7 @@ func applyRules(w http.ResponseWriter, req *http.Request, host string, reqID int
 	if rec := recordedMocks.Lookup(req.Method, host, req.URL.Path, req.URL.RawQuery); rec != nil {
 		label("mock-from: #" + strconv.Itoa(rec.ID))
 		status, h, b := recordedResponse(rec)
+		applyHeaderRules(out.headers, "response", h)
 		serveSynthetic(w, req, reqID, facts, status, h, b)
 		out.done = true
 		return out
