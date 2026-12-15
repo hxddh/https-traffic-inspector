@@ -31,7 +31,7 @@ type bodySampler struct {
 	limit    int
 	expect   int64 // declared length, or -1 when unknown
 	keepTail bool  // retain a rolling tail past limit for uncompressed event streams
-	onDone   func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time)
+	onDone   func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time, end bodyEnd)
 
 	mu        sync.Mutex
 	buf       bytes.Buffer
@@ -43,7 +43,7 @@ type bodySampler struct {
 	fired     bool
 }
 
-func newBodySampler(rc io.ReadCloser, limit int, expect int64, keepTail bool, onDone func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time)) *bodySampler {
+func newBodySampler(rc io.ReadCloser, limit int, expect int64, keepTail bool, onDone func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time, end bodyEnd)) *bodySampler {
 	return &bodySampler{rc: rc, limit: limit, expect: expect, keepTail: keepTail, onDone: onDone}
 }
 
@@ -74,7 +74,11 @@ func (s *bodySampler) Read(p []byte) (int, error) {
 		s.mu.Unlock()
 	}
 	if err != nil {
-		s.fire(err == io.EOF)
+		var readErr error
+		if err != io.EOF {
+			readErr = err
+		}
+		s.fire(err == io.EOF, readErr)
 	}
 	return n, err
 }
@@ -94,13 +98,13 @@ func (s *bodySampler) appendTail(p []byte) {
 }
 
 func (s *bodySampler) Close() error {
-	s.fire(false) // a no-op if EOF was already seen
+	s.fire(false, nil) // a no-op if EOF was already seen
 	return s.rc.Close()
 }
 
 // fire delivers the sample once, whether the body ended in EOF, an error, or a
 // Close by a consumer that stopped reading early.
-func (s *bodySampler) fire(reachedEOF bool) {
+func (s *bodySampler) fire(reachedEOF bool, readErr error) {
 	s.mu.Lock()
 	if s.fired {
 		s.mu.Unlock()
@@ -119,14 +123,30 @@ func (s *bodySampler) fire(reachedEOF bool) {
 	// its consumer stopped before reading EOF.
 	whole := reachedEOF || (s.expect >= 0 && s.total == s.expect)
 	incomplete := s.overflow || !whole
+	// Why a body that did not reach its end stopped: its stream failed, or
+	// whoever was reading it closed it first. A capture that only overflowed
+	// its limit is not a cut body.
+	var end bodyEnd
+	if !whole {
+		end = bodyEnd{err: readErr, closedEarly: readErr == nil, expect: s.expect}
+	}
 	total := s.total
 	first := s.firstByte
 	cb := s.onDone
 	s.mu.Unlock()
 
 	if cb != nil {
-		cb(raw, tail, tailCut, incomplete, total, first)
+		cb(raw, tail, tailCut, incomplete, total, first, end)
 	}
+}
+
+// bodyEnd describes a body that stopped before its end: err is the read
+// error that ended it, or closedEarly that its reader closed it first.
+// The zero value means the body ended normally.
+type bodyEnd struct {
+	err         error
+	closedEarly bool
+	expect      int64 // declared length, or -1
 }
 
 // sampleBody installs a sampler on *bodyp and returns. onDone is invoked when
@@ -157,13 +177,14 @@ func sampleBodyFor(bodyp *io.ReadCloser, h http.Header, length int64, limit int,
 	ct := h.Get("Content-Type")
 	uncompressedStream := len(body.SplitEncodings(h.Get("Content-Encoding"))) == 0 &&
 		(body.IsSSE(ct) || body.IsNDJSON(ct)) && limit > 0
-	*bodyp = newBodySampler(*bodyp, limit, length, uncompressedStream, func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time) {
+	*bodyp = newBodySampler(*bodyp, limit, length, uncompressedStream, func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time, end bodyEnd) {
 		var stitched []byte
 		if len(tail) > 0 && uncompressedStream {
 			stitched = stitchStreamSample(ct, raw, tail, tailCut)
 		}
 		v := decodeBody(h, raw, stitched, incomplete)
 		v.Raw, v.StreamSample, v.RawTruncated, v.Size, v.FirstByteAt = raw, stitched, incomplete, total, firstByte
+		v.End = end
 		onDone(v)
 	})
 }

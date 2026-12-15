@@ -207,8 +207,8 @@ Options:
 		fmt.Fprintf(os.Stderr, "httpmon query: unknown --format %q (want summary, json, text, curl or har)\n", *format)
 		return 1
 	}
-	if *format == "har" && (*follow || *wait) {
-		fmt.Fprintf(os.Stderr, "httpmon query: --format har cannot be used with --follow or --wait\n")
+	if *format == "har" && (*follow || *wait || *diagnose) {
+		fmt.Fprintf(os.Stderr, "httpmon query: --format har cannot be used with --follow, --wait or --diagnose\n")
 		return 1
 	}
 	if *wait && (*follow || *bodyFlag != "" || pos[0] == "-") {
@@ -502,6 +502,9 @@ func prepareForDisplayWith(e *exchange.Exchange, budget int, unmasked bool) {
 	if e.Meta == nil && !e.Redacted {
 		t, _ := time.Parse(time.RFC3339Nano, e.Time)
 		e.Meta = exchange.ExtractMeta(e.Method, rawReqH, exchange.Headers(rawRespH).HTTP(), e.Status, t, gqlOp)
+	} else if e.Meta != nil && e.Meta.ServerTiming == nil && rawRespH != nil {
+		// Recorded before Server-Timing was parsed: read it from the headers.
+		e.Meta.ServerTiming = exchange.ParseServerTiming(exchange.Headers(rawRespH).HTTP().Values("Server-Timing"))
 	}
 	maskHdr := func(h exchange.Headers) exchange.Headers {
 		if unmasked {
@@ -515,8 +518,10 @@ func prepareForDisplayWith(e *exchange.Exchange, budget int, unmasked bool) {
 	e.Request.Headers = maskHdr(e.Request.Headers)
 	if e.Response != nil {
 		var savedStream *body.StreamInfo
+		rawCut := false
 		if e.Response.Body != nil {
 			savedStream = e.Response.Body.Stream
+			rawCut = e.Response.Body.Raw != nil && e.Response.Body.Raw.Truncated
 		}
 		e.Response.Headers = maskHdr(e.Response.Headers)
 		if len(e.Response.Trailers) > 0 {
@@ -524,7 +529,19 @@ func prepareForDisplayWith(e *exchange.Exchange, budget int, unmasked bool) {
 		}
 		var hint string
 		e.Response.Body, hint = rerenderWith(e.Response.Headers, e.Response.Body, budget)
-		if savedStream != nil && e.Response.Body != nil && e.Response.Body.Stream != nil && e.Response.Body.Stream.TTFTMs == 0 {
+		switch {
+		case savedStream != nil && rawCut && e.Response.Body != nil:
+			// Only a prefix of the stream was kept, but the summary saved at
+			// capture time was built from its head and tail: re-decoding the
+			// prefix would lose the closing events -- an error frame, the
+			// token usage, the end of the assembled text. Keep the saved one.
+			e.Response.Body.Stream = savedStream
+			e.Response.Body.Truncated = true
+			if savedStream.Error != "" {
+				hint = savedStream.Error
+				e.Response.Body.SoftErrorKind, e.Response.Body.SoftErrorHint = savedStream.Format, savedStream.Error
+			}
+		case savedStream != nil && e.Response.Body != nil && e.Response.Body.Stream != nil && e.Response.Body.Stream.TTFTMs == 0:
 			e.Response.Body.Stream.TTFTMs = savedStream.TTFTMs
 		}
 		if e.Status >= 400 {
@@ -678,11 +695,18 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 		if t.SendMs > 0 {
 			parts = append(parts, fmt.Sprintf("send %.1fms", t.SendMs))
 		}
-		parts = append(parts, fmt.Sprintf("ttfb %.1fms", t.WaitMs))
+		if t.WaitMs > 0 || e.Error == nil {
+			parts = append(parts, fmt.Sprintf("ttfb %.1fms", t.WaitMs))
+		}
 		if t.RecvMs > 0 {
 			parts = append(parts, fmt.Sprintf("recv %.1fms", t.RecvMs))
 		}
-		fmt.Fprintf(&b, "Timing: %s\n", strings.Join(parts, " · "))
+		line := strings.Join(parts, " · ")
+		if e.Error != nil && e.Error.Phase != "" {
+			// A failed exchange's last phase ran until the failure.
+			line += " → failed during " + e.Error.Phase
+		}
+		fmt.Fprintf(&b, "Timing: %s\n", line)
 	}
 	if c := e.Conn; c != nil {
 		certDesc := ""
@@ -713,6 +737,9 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 				if c.ALPN != "" {
 					tlsDesc += " (" + textsafe.Line(c.ALPN) + ")"
 				}
+				if c.TLSResumed {
+					tlsDesc += " resumed"
+				}
 				parts = append(parts, tlsDesc)
 			}
 			if certDesc != "" {
@@ -722,6 +749,13 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 		} else if certDesc != "" {
 			// A failed exchange keeps only what the server presented.
 			fmt.Fprintf(&b, "Certificate presented: %s\n", certDesc)
+		}
+		if len(c.DNSAddrs) > 0 {
+			addrs := make([]string, len(c.DNSAddrs))
+			for i, a := range c.DNSAddrs {
+				addrs[i] = textsafe.Line(a)
+			}
+			fmt.Fprintf(&b, "  DNS: %s\n", strings.Join(addrs, ", "))
 		}
 		if len(c.CertSANs) > 0 {
 			sans := make([]string, len(c.CertSANs))
@@ -758,6 +792,19 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 			// was sent.
 			fmt.Fprintf(&b, "  Chain: %s → %s (not sent)\n", textsafe.Line(c.CertSubject), textsafe.Line(c.CertIssuer))
 		}
+	}
+	for _, cut := range []struct {
+		what string
+		c    *exchange.BodyCut
+	}{{"Request", e.Request.Cut}, {"Response", responseCut(e)}} {
+		if cut.c == nil {
+			continue
+		}
+		line := cut.c.Describe(cut.what + " body")
+		if cut.c.Message != "" {
+			line += ": " + textsafe.Line(cut.c.Message)
+		}
+		fmt.Fprintf(&b, "%s\n", line)
 	}
 	if cs := e.Cause; cs != nil {
 		var parts []string
@@ -818,6 +865,20 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 				parts = append(parts, "reset="+textsafe.Line(rl.Reset))
 			}
 			fmt.Fprintf(&b, "Rate-Limit: %s\n", strings.Join(parts, " "))
+		}
+		if len(m.ServerTiming) > 0 {
+			parts := make([]string, len(m.ServerTiming))
+			for i, st := range m.ServerTiming {
+				p := textsafe.Line(st.Name)
+				if st.DurMs != nil {
+					p += fmt.Sprintf(" %.1fms", *st.DurMs)
+				}
+				if st.Desc != "" {
+					p += " (" + textsafe.Line(st.Desc) + ")"
+				}
+				parts[i] = p
+			}
+			fmt.Fprintf(&b, "Server timing: %s\n", strings.Join(parts, " · "))
 		}
 		if m.Cache != "" {
 			fmt.Fprintf(&b, "Cache: %s\n", textsafe.Line(m.Cache))
@@ -1042,4 +1103,11 @@ func readWhole(path string, fn func(*exchange.Exchange) bool) (bool, error) {
 			return true, nil
 		}
 	}
+}
+
+func responseCut(e *exchange.Exchange) *exchange.BodyCut {
+	if e.Response == nil {
+		return nil
+	}
+	return e.Response.Cut
 }

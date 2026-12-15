@@ -288,9 +288,12 @@ type Diagnosis struct {
 	HardErrors []string       `json:"hard_errors,omitempty"`
 	SoftErrors []string       `json:"soft_errors,omitempty"`
 	HTTP4xx5xx []string       `json:"http_errors,omitempty"`
-	Tunnels    []string       `json:"tunnels,omitempty"`
-	Slowest    []string       `json:"slowest,omitempty"`
-	Insights   []string       `json:"insights,omitempty"`
+	// CutBodies are exchanges whose request or response body broke off
+	// partway through an error (not a client that simply stopped reading).
+	CutBodies []string `json:"cut_bodies,omitempty"`
+	Tunnels   []string `json:"tunnels,omitempty"`
+	Slowest   []string `json:"slowest,omitempty"`
+	Insights  []string `json:"insights,omitempty"`
 }
 
 // Diagnose analyses a session's exchanges into a single compact report.
@@ -334,6 +337,9 @@ func Diagnose(list []*Exchange) Diagnosis {
 				}
 			} else if e.Status >= 400 && len(d.HTTP4xx5xx) < 15 {
 				d.HTTP4xx5xx = append(d.HTTP4xx5xx, e.SummaryLine())
+			}
+			if c := brokenCut(e); c != "" && len(d.CutBodies) < 15 {
+				d.CutBodies = append(d.CutBodies, c)
 			}
 			if e.WebSocket == nil {
 				httpList = append(httpList, e)
@@ -385,10 +391,33 @@ func (d Diagnosis) String() string {
 	writeSection("Hard failures (network / TLS / tunnel)", d.HardErrors)
 	writeSection("Protocol soft errors (HTTP 200 with error)", d.SoftErrors)
 	writeSection("HTTP 4xx/5xx responses", d.HTTP4xx5xx)
+	writeSection("Bodies cut short", d.CutBodies)
 	writeSection("Relayed non-HTTP tunnels", d.Tunnels)
 	writeSection("Slowest exchanges", d.Slowest)
-	if len(d.Insights) == 0 && len(d.HardErrors) == 0 && len(d.SoftErrors) == 0 && len(d.HTTP4xx5xx) == 0 {
+	if len(d.Insights) == 0 && len(d.HardErrors) == 0 && len(d.SoftErrors) == 0 && len(d.HTTP4xx5xx) == 0 && len(d.CutBodies) == 0 {
 		b.WriteString("\nNo errors or causal anomalies detected.\n")
 	}
 	return b.String()
+}
+
+// brokenCut describes an exchange whose body broke off on an error, or ""
+// when neither body did. A body a client deliberately stopped reading is not
+// counted.
+func brokenCut(e *Exchange) string {
+	for _, c := range []struct {
+		what string
+		cut  *BodyCut
+	}{{"request", e.Request.Cut}, {"response", responseCutOf(e)}} {
+		if c.cut != nil && c.cut.Kind != "" && c.cut.Kind != KindCanceled {
+			return fmt.Sprintf("#%d %s %s — %s", e.ID, e.Method, ShortURL(e.URL), c.cut.Describe(c.what))
+		}
+	}
+	return ""
+}
+
+func responseCutOf(e *Exchange) *BodyCut {
+	if e.Response == nil {
+		return nil
+	}
+	return e.Response.Cut
 }

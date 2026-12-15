@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"sort"
@@ -70,16 +71,35 @@ type HARResponse struct {
 	// reads _error for a request that failed.
 	Error    string         `json:"_error,omitempty"`
 	Trailers []HARNameValue `json:"_trailers,omitempty"`
+	// Cut is set when the response body stopped before its end.
+	Cut *BodyCut `json:"_cut,omitempty"`
 }
 
 // HARTimings are an entry's phases in milliseconds.
 type HARTimings struct {
+	// Blocked is time not accounted for by the other phases (queueing, and
+	// the proxy's own work), so the phases add up to the entry's time.
+	Blocked float64 `json:"blocked,omitempty"`
 	DNS     float64 `json:"dns,omitempty"`
 	Connect float64 `json:"connect,omitempty"`
 	SSL     float64 `json:"ssl,omitempty"`
 	Send    float64 `json:"send"`
 	Wait    float64 `json:"wait"`
 	Receive float64 `json:"receive"`
+}
+
+// HARTLS is an entry's upstream TLS state (a non-standard "_tls" field).
+type HARTLS struct {
+	Protocol  string    `json:"protocol,omitempty"`
+	Cipher    string    `json:"cipher,omitempty"`
+	ALPN      string    `json:"alpn,omitempty"`
+	Resumed   bool      `json:"resumed,omitempty"`
+	Subject   string    `json:"subjectName,omitempty"`
+	Issuer    string    `json:"issuer,omitempty"`
+	SANs      []string  `json:"sanList,omitempty"`
+	ValidFrom string    `json:"validFrom,omitempty"`
+	ValidTo   string    `json:"validTo,omitempty"`
+	Chain     []CertRef `json:"chain,omitempty"`
 }
 
 // HARWSMessage is one WebSocket message in the form Chrome DevTools exports
@@ -93,16 +113,19 @@ type HARWSMessage struct {
 
 // HAREntry is one exchange.
 type HAREntry struct {
-	StartedDateTime string         `json:"startedDateTime"`
-	Time            float64        `json:"time"`
-	Request         HARRequest     `json:"request"`
-	Response        HARResponse    `json:"response"`
-	Cache           struct{}       `json:"cache"`
-	Timings         HARTimings     `json:"timings"`
-	ServerIPAddress string         `json:"serverIPAddress,omitempty"`
-	Connection      string         `json:"connection,omitempty"`
-	ResourceType    string         `json:"_resourceType,omitempty"`
-	WSMessages      []HARWSMessage `json:"_webSocketMessages,omitempty"`
+	StartedDateTime string      `json:"startedDateTime"`
+	Time            float64     `json:"time"`
+	Request         HARRequest  `json:"request"`
+	Response        HARResponse `json:"response"`
+	Cache           struct{}    `json:"cache"`
+	Timings         HARTimings  `json:"timings"`
+	ServerIPAddress string      `json:"serverIPAddress,omitempty"`
+	Connection      string      `json:"connection,omitempty"`
+	// TLS is the negotiated upstream TLS state and the certificate the
+	// server presented, when the connection used TLS.
+	TLS          *HARTLS        `json:"_tls,omitempty"`
+	ResourceType string         `json:"_resourceType,omitempty"`
+	WSMessages   []HARWSMessage `json:"_webSocketMessages,omitempty"`
 }
 
 // HARTruncatedComment marks a body HAR holds only a prefix of.
@@ -159,6 +182,13 @@ func ToHAR(e *Exchange) HAREntry {
 		} else if ip := net.ParseIP(strings.Trim(e.Conn.RemoteAddr, "[]")); ip != nil {
 			h.ServerIPAddress = ip.String()
 		}
+		if c := e.Conn; c.TLSVersion != "" || c.CertSubject != "" {
+			h.TLS = &HARTLS{
+				Protocol: c.TLSVersion, Cipher: c.CipherSuite, ALPN: c.ALPN, Resumed: c.TLSResumed,
+				Subject: c.CertSubject, Issuer: c.CertIssuer, SANs: c.CertSANs,
+				ValidFrom: c.CertNotBefore, ValidTo: c.CertNotAfter, Chain: c.CertChain,
+			}
+		}
 	}
 	if b := e.Request.Body; b != nil {
 		h.Request.BodySize = b.Size
@@ -175,12 +205,16 @@ func ToHAR(e *Exchange) HAREntry {
 	}
 	if e.Error != nil {
 		h.Response.Error = e.Error.Kind + ": " + e.Error.Message
+		if e.Error.Phase != "" && e.Error.Phase != e.Error.Kind {
+			h.Response.Error = e.Error.Kind + " during " + e.Error.Phase + ": " + e.Error.Message
+		}
 		return h
 	}
 	r := e.Response
 	if r == nil {
 		return h
 	}
+	h.Response.Cut = r.Cut
 	h.Response.Status = e.Status
 	h.Response.StatusText = e.StatusText
 	h.Response.HTTPVersion = protoOr(r.Proto)
@@ -237,18 +271,27 @@ func protoOr(p string) string {
 	return p
 }
 
+// harTimings maps phase timings to HAR's. In HAR, connect includes the TLS
+// handshake (ssl is reported separately but is part of connect), and the
+// phases other than ssl add up to the entry's time; what no phase accounts
+// for is reported as blocked.
 func harTimings(e *Exchange) HARTimings {
-	if t := e.Timings; t != nil {
-		return HARTimings{
-			DNS:     t.DNSMs,
-			Connect: t.TCPMs,
-			SSL:     t.TLSMs,
-			Send:    t.SendMs,
-			Wait:    t.WaitMs,
-			Receive: t.RecvMs,
-		}
+	t := e.Timings
+	if t == nil {
+		return HARTimings{Wait: e.DurationMs}
 	}
-	return HARTimings{Wait: e.DurationMs}
+	h := HARTimings{
+		DNS:     t.DNSMs,
+		Connect: t.TCPMs + t.TLSMs,
+		SSL:     t.TLSMs,
+		Send:    t.SendMs,
+		Wait:    t.WaitMs,
+		Receive: t.RecvMs,
+	}
+	if rest := e.DurationMs - (h.DNS + h.Connect + h.Send + h.Wait + h.Receive); rest >= 0.001 {
+		h.Blocked = math.Round(rest*1000) / 1000
+	}
+	return h
 }
 
 // harBody is a body's decoded bytes as HAR text: verbatim when valid UTF-8,

@@ -110,7 +110,7 @@ func forwardRequest(w http.ResponseWriter, req *http.Request, client *http.Clien
 	if err != nil {
 		canceled := errors.Is(err, context.Canceled)
 		if shouldLog {
-			logFailure(reqID, facts, err)
+			logFailureTraced(reqID, facts, err, tr)
 		} else if !canceled {
 			noticef("upstream request to %s failed: %v", req.URL.Host, err)
 		}

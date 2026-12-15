@@ -3,6 +3,7 @@ package exchange
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,6 +19,16 @@ type SemanticMeta struct {
 	Cache     string         `json:"cache,omitempty"`
 	CORS      *CORSMeta      `json:"cors,omitempty"`
 	GraphQLOp string         `json:"graphql_op,omitempty"`
+	// ServerTiming is the server's own account of where its time went, from
+	// the Server-Timing response header.
+	ServerTiming []ServerTiming `json:"server_timing,omitempty"`
+}
+
+// ServerTiming is one metric of a Server-Timing header.
+type ServerTiming struct {
+	Name  string   `json:"name"`
+	DurMs *float64 `json:"dur_ms,omitempty"`
+	Desc  string   `json:"desc,omitempty"`
 }
 
 // AuthMeta describes the authentication mechanism and non-secret token metadata.
@@ -58,9 +69,10 @@ func ExtractMeta(method string, reqH, respH http.Header, status int, refTime tim
 		m.RateLimit = inspectRateLimit(respH)
 		m.Cache = inspectCache(respH, status)
 		m.CORS = inspectCORS(method, reqH, respH)
+		m.ServerTiming = ParseServerTiming(respH.Values("Server-Timing"))
 	}
 	m.GraphQLOp = gqlOp
-	if m.Auth == nil && m.RateLimit == nil && m.Cache == "" && m.CORS == nil && m.GraphQLOp == "" {
+	if m.Auth == nil && m.RateLimit == nil && m.Cache == "" && m.CORS == nil && m.GraphQLOp == "" && m.ServerTiming == nil {
 		return nil
 	}
 	return &m
@@ -253,4 +265,64 @@ func headerListContains(list, item string) bool {
 		}
 	}
 	return false
+}
+
+// maxServerTimings bounds how many Server-Timing metrics one record keeps.
+const maxServerTimings = 16
+
+// ParseServerTiming reads Server-Timing header values (W3C Server Timing):
+// comma-separated metrics, each a name followed by ";dur=<ms>" and
+// ";desc=<text>" parameters in any order, the description optionally quoted.
+// Unknown parameters are ignored; a metric without a name is skipped.
+func ParseServerTiming(values []string) []ServerTiming {
+	var out []ServerTiming
+	for _, v := range values {
+		for _, metric := range splitOutsideQuotes(v, ',') {
+			params := splitOutsideQuotes(metric, ';')
+			name := strings.TrimSpace(params[0])
+			if name == "" {
+				continue
+			}
+			st := ServerTiming{Name: name}
+			for _, p := range params[1:] {
+				k, val, _ := strings.Cut(p, "=")
+				val = strings.TrimSpace(val)
+				if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+					val = strings.ReplaceAll(val[1:len(val)-1], `\"`, `"`)
+				}
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "dur":
+					if d, err := strconv.ParseFloat(val, 64); err == nil && d >= 0 && !math.IsInf(d, 0) {
+						st.DurMs = &d
+					}
+				case "desc":
+					st.Desc = val
+				}
+			}
+			out = append(out, st)
+			if len(out) == maxServerTimings {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// splitOutsideQuotes splits s at sep, ignoring separators inside double
+// quotes (a description may contain commas or semicolons).
+func splitOutsideQuotes(s string, sep byte) []string {
+	var parts []string
+	inQuote, start := false, 0
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '\\' && inQuote:
+			i++
+		case s[i] == '"':
+			inQuote = !inQuote
+		case s[i] == sep && !inQuote:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
 }

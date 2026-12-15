@@ -62,6 +62,9 @@ type upstreamTrace struct {
 	connID     int
 	remoteAddr string
 	tlsState   *tls.ConnectionState
+
+	dnsAddrs []string // what the host name resolved to
+	dialAddr string   // the address last dialled, kept for a failed dial
 }
 
 func withUpstreamTrace(ctx context.Context) (context.Context, *upstreamTrace) {
@@ -72,17 +75,25 @@ func withUpstreamTrace(ctx context.Context) (context.Context, *upstreamTrace) {
 			ut.dnsStart = time.Now()
 			ut.mu.Unlock()
 		},
-		DNSDone: func(httptrace.DNSDoneInfo) {
+		DNSDone: func(info httptrace.DNSDoneInfo) {
 			ut.mu.Lock()
 			if !ut.dnsStart.IsZero() {
 				ut.dnsDur += time.Since(ut.dnsStart)
 				ut.dnsStart = time.Time{}
 			}
+			ut.dnsAddrs = ut.dnsAddrs[:0]
+			for i, a := range info.Addrs {
+				if i == maxDNSAddrs {
+					break
+				}
+				ut.dnsAddrs = append(ut.dnsAddrs, a.String())
+			}
 			ut.mu.Unlock()
 		},
-		ConnectStart: func(_, _ string) {
+		ConnectStart: func(_, addr string) {
 			ut.mu.Lock()
 			ut.tcpStart = time.Now()
+			ut.dialAddr = addr
 			ut.mu.Unlock()
 		},
 		ConnectDone: func(_, _ string, _ error) {
@@ -188,13 +199,93 @@ func (ut *upstreamTrace) finish(reqStart time.Time, headDur, totalDur time.Durat
 		Reused:     ut.reused,
 		RemoteAddr: ut.remoteAddr,
 	}
+	ut.fillConn(ci, cs, reqStart)
+	return timings, ci
+}
+
+// fillConn adds what the trace learned about the connection: the resolved
+// addresses and, once TLS was negotiated, its parameters and certificates.
+func (ut *upstreamTrace) fillConn(ci *exchange.ConnInfo, cs *tls.ConnectionState, now time.Time) {
+	if len(ut.dnsAddrs) > 0 {
+		ci.DNSAddrs = append([]string(nil), ut.dnsAddrs...)
+	}
 	if cs != nil {
 		ci.TLSVersion = tls.VersionName(cs.Version)
 		ci.CipherSuite = tls.CipherSuiteName(cs.CipherSuite)
 		ci.ALPN = cs.NegotiatedProtocol
-		fillCertInfo(ci, cs.PeerCertificates, reqStart)
+		ci.TLSResumed = cs.DidResume
+		fillCertInfo(ci, cs.PeerCertificates, now)
 	}
-	return timings, ci
+}
+
+// failed describes how far an upstream request got before it failed: the
+// phase it was in, the time spent in each phase reached (the one in flight
+// counted up to the failure), and what is known of the connection. Each
+// phase's start time is cleared when that phase completes, so a start still
+// set is the phase that was interrupted. It returns an empty phase and nil
+// timings when the request never reached the network (for example a request
+// that could not be built).
+func (ut *upstreamTrace) failed(reqStart time.Time) (phase string, t *exchange.Timings, ci *exchange.ConnInfo) {
+	if ut == nil {
+		return "", nil, nil
+	}
+	now := time.Now()
+	ut.mu.Lock()
+	defer ut.mu.Unlock()
+
+	dns, tcp, tlsd := ut.dnsDur, ut.tcpDur, ut.tlsDur
+	var send, wait time.Duration
+	switch {
+	case !ut.dnsStart.IsZero():
+		phase, dns = "dns", dns+now.Sub(ut.dnsStart)
+	case !ut.tcpStart.IsZero():
+		phase, tcp = "connect", tcp+now.Sub(ut.tcpStart)
+	case !ut.tlsStart.IsZero():
+		phase, tlsd = "tls", tlsd+now.Sub(ut.tlsStart)
+	case !ut.hasConn:
+		// Nothing in flight and no connection: either the request never got
+		// as far as dialling, or a dial/handshake failed and was recorded as
+		// done. The last completed phase tells which.
+		switch {
+		case ut.tlsDur > 0:
+			phase = "tls"
+		case ut.tcpDur > 0 || ut.dialAddr != "":
+			phase = "connect"
+		case ut.dnsDur > 0:
+			phase = "dns"
+		}
+	case ut.wroteReqAt.IsZero():
+		phase, send = "send", now.Sub(ut.gotConnAt)
+	case ut.firstByte.IsZero():
+		phase, wait = "wait", now.Sub(ut.wroteReqAt)
+		if ut.wroteReqAt.After(ut.gotConnAt) {
+			send = ut.wroteReqAt.Sub(ut.gotConnAt)
+		}
+	default:
+		phase = "read"
+		if ut.wroteReqAt.After(ut.gotConnAt) {
+			send = ut.wroteReqAt.Sub(ut.gotConnAt)
+		}
+		if ut.firstByte.After(ut.wroteReqAt) {
+			wait = ut.firstByte.Sub(ut.wroteReqAt)
+		}
+	}
+	if phase == "" {
+		return "", nil, nil
+	}
+	t = &exchange.Timings{
+		DNSMs: millis(dns), TCPMs: millis(tcp), TLSMs: millis(tlsd),
+		SendMs: millis(send), WaitMs: millis(wait),
+	}
+	ci = &exchange.ConnInfo{ID: ut.connID, Reused: ut.reused, RemoteAddr: ut.remoteAddr}
+	if ci.RemoteAddr == "" {
+		ci.RemoteAddr = ut.dialAddr
+	}
+	ut.fillConn(ci, ut.tlsState, reqStart)
+	if ci.RemoteAddr == "" && ci.DNSAddrs == nil && ci.TLSVersion == "" {
+		ci = nil
+	}
+	return phase, t, ci
 }
 
 // Bounds on what one record keeps of a certificate, so a server presenting
@@ -202,6 +293,7 @@ func (ut *upstreamTrace) finish(reqStart time.Time, headDur, totalDur time.Durat
 const (
 	maxCertSANs  = 20
 	maxCertChain = 8
+	maxDNSAddrs  = 16
 )
 
 // fillCertInfo describes the presented chain: the leaf's subject, issuer,
@@ -270,4 +362,13 @@ func failedCertConn(err error, now time.Time) *exchange.ConnInfo {
 	ci := &exchange.ConnInfo{}
 	fillCertInfo(ci, cve.UnverifiedCertificates, now)
 	return ci
+}
+
+// mergeCertInfo copies the certificate fields of src into dst, for a failure
+// whose connection details came from the trace and whose chain came from
+// the verification error.
+func mergeCertInfo(dst, src *exchange.ConnInfo) {
+	dst.CertSubject, dst.CertIssuer, dst.CertDaysLeft = src.CertSubject, src.CertIssuer, src.CertDaysLeft
+	dst.CertNotBefore, dst.CertNotAfter = src.CertNotBefore, src.CertNotAfter
+	dst.CertSANs, dst.CertChain = src.CertSANs, src.CertChain
 }

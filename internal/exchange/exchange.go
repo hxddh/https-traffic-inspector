@@ -78,7 +78,7 @@ type Timings struct {
 	TCPMs  float64 `json:"tcp_ms,omitempty"`
 	TLSMs  float64 `json:"tls_ms,omitempty"`
 	SendMs float64 `json:"send_ms,omitempty"`
-	WaitMs float64 `json:"wait_ms"`
+	WaitMs float64 `json:"wait_ms,omitempty"`
 	RecvMs float64 `json:"recv_ms,omitempty"`
 }
 
@@ -93,6 +93,12 @@ type ConnInfo struct {
 	CertSubject  string `json:"cert_subject,omitempty"`
 	CertIssuer   string `json:"cert_issuer,omitempty"`
 	CertDaysLeft *int   `json:"cert_days_left,omitempty"`
+	// TLSResumed reports that the TLS session was resumed rather than fully
+	// negotiated.
+	TLSResumed bool `json:"tls_resumed,omitempty"`
+	// DNSAddrs are the addresses the upstream host name resolved to, when a
+	// lookup was made for this exchange; RemoteAddr is the one dialled.
+	DNSAddrs []string `json:"dns_addrs,omitempty"`
 	// CertNotBefore and CertNotAfter are the leaf's validity window (RFC 3339).
 	CertNotBefore string `json:"cert_not_before,omitempty"`
 	CertNotAfter  string `json:"cert_not_after,omitempty"`
@@ -111,6 +117,35 @@ type CertRef struct {
 	Issuer  string `json:"issuer"`
 }
 
+// BodyCut says a body ended before it was complete, and who ended it.
+type BodyCut struct {
+	// By is "upstream" (the server's side failed or stopped) or "client"
+	// (the client disconnected or stopped reading).
+	By string `json:"by"`
+	// Kind classifies the error that ended it (reset, timeout, canceled…);
+	// empty when a reader simply closed the body early.
+	Kind    string `json:"kind,omitempty"`
+	Message string `json:"message,omitempty"`
+	// Received is how many bytes arrived; Expected the declared length,
+	// when there was one.
+	Received int64 `json:"received"`
+	Expected int64 `json:"expected,omitempty"`
+}
+
+// Describe says, for a summary, which body was cut, by whom, and how far it
+// got: "response cut by upstream (reset) after 1000 B of 97.7 KB".
+func (c *BodyCut) Describe(what string) string {
+	s := what + " cut by " + c.By
+	if c.Kind != "" {
+		s += " (" + c.Kind + ")"
+	}
+	s += " after " + formatSize(c.Received)
+	if c.Expected > 0 {
+		s += " of " + formatSize(c.Expected)
+	}
+	return s
+}
+
 // TunnelInfo describes a non-HTTP CONNECT tunnel relayed without inspection.
 type TunnelInfo struct {
 	Target    string `json:"target"`
@@ -124,6 +159,10 @@ type Message struct {
 	Headers  Headers        `json:"headers"`
 	Trailers Headers        `json:"trailers,omitempty"`
 	Body     *body.Rendered `json:"body,omitempty"`
+	// Cut is set when the body stopped before its end: the connection
+	// failed mid-body or one side stopped reading. A body only shortened by
+	// the capture limit is not cut (see Body.Truncated).
+	Cut *BodyCut `json:"cut,omitempty"`
 }
 
 // Headers maps each header name to its values, in order.
@@ -156,6 +195,10 @@ func (h Headers) HTTP() http.Header {
 type Error struct {
 	Kind    string `json:"kind"`
 	Message string `json:"message"`
+	// Phase is the stage an upstream request had reached when it failed:
+	// "dns", "connect", "tls", "send", "wait" (for the response head) or
+	// "read" (the response head was cut short). Empty when unknown.
+	Phase string `json:"phase,omitempty"`
 }
 
 // GRPCStatus is a gRPC call's outcome, from its trailers.
@@ -208,7 +251,12 @@ func (e *Exchange) SummaryLine() string {
 	case e.Kind == "tunnel" && e.Tunnel != nil:
 		fmt.Fprintf(&b, "tunnel (%s↑ %s↓, %s)", formatSize(e.Tunnel.BytesUp), formatSize(e.Tunnel.BytesDown), dur)
 	case e.Error != nil:
-		fmt.Fprintf(&b, "ERR %s (%s)", e.Error.Kind, dur)
+		if e.Error.Phase != "" && e.Error.Phase != e.Error.Kind {
+			// Where it failed, unless the kind already says so (dns).
+			fmt.Fprintf(&b, "ERR %s during %s (%s)", e.Error.Kind, e.Error.Phase, dur)
+		} else {
+			fmt.Fprintf(&b, "ERR %s (%s)", e.Error.Kind, dur)
+		}
 		if e.Error.Kind == "other" {
 			fmt.Fprintf(&b, ": %s", clip(e.Error.Message, 80))
 		}
@@ -254,6 +302,12 @@ func (e *Exchange) SummaryLine() string {
 		} else {
 			fmt.Fprintf(&b, " (%s, %s)", dur, formatSize(size))
 		}
+	}
+	if e.Request.Cut != nil {
+		fmt.Fprintf(&b, " [%s]", e.Request.Cut.Describe("request"))
+	}
+	if e.Response != nil && e.Response.Cut != nil {
+		fmt.Fprintf(&b, " [%s]", e.Response.Cut.Describe("response"))
 	}
 	if e.Conn != nil && e.Conn.CertDaysLeft != nil && *e.Conn.CertDaysLeft <= 7 {
 		fmt.Fprintf(&b, " [cert %dd]", *e.Conn.CertDaysLeft)

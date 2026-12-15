@@ -105,7 +105,8 @@ Structured output
   multipart bodies are dissected into parts; non-secret JWT/SigV4/CORS/cache
   metadata is under "meta"; phase timings under "timings"; connection reuse
   and TLS under "conn"; redirects and retries under "cause".
-  Failures are "error": {"kind": …, "message": …}, kind one of:
+  Failures are "error": {"kind": …, "message": …, "phase": …}, with
+  "timings"/"conn" showing how far the request got; kind one of:
     ` + strings.Join(exchange.Kinds, ", ") + `
 
 Untrusted content & Credentials
@@ -172,6 +173,8 @@ var exchangeSchema = `{
         "cert_subject": {"type": "string"},
         "cert_issuer": {"type": "string"},
         "cert_days_left": {"type": "integer"},
+        "tls_resumed": {"type": "boolean", "description": "The TLS session was resumed rather than fully negotiated."},
+        "dns_addrs": {"type": "array", "items": {"type": "string"}, "description": "Addresses the host name resolved to; remote_addr is the one dialled."},
         "cert_not_before": {"type": "string", "format": "date-time"},
         "cert_not_after": {"type": "string", "format": "date-time"},
         "cert_sans": {"type": "array", "items": {"type": "string"}, "description": "Leaf subject alternative names (DNS names and IPs)."},
@@ -192,7 +195,8 @@ var exchangeSchema = `{
       "required": ["kind", "message"],
       "properties": {
         "kind": {"enum": ["` + strings.Join(exchange.Kinds, `", "`) + `"]},
-        "message": {"type": "string"}
+        "message": {"type": "string"},
+        "phase": {"enum": ["dns", "connect", "tls", "send", "wait", "read"], "description": "Upstream phase the request was in when it failed; timings and conn then describe how far it got."}
       }
     },
     "app_error": {
@@ -260,7 +264,16 @@ var exchangeSchema = `{
             "problem": {"type": "string"}
           }
         },
-        "graphql_op": {"type": "string"}
+        "graphql_op": {"type": "string"},
+        "server_timing": {
+          "type": "array",
+          "description": "The server's own timing breakdown, from the Server-Timing response header.",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {"name": {"type": "string"}, "dur_ms": {"type": "number"}, "desc": {"type": "string"}}
+          }
+        }
       }
     },
     "cause": {
@@ -288,7 +301,19 @@ var exchangeSchema = `{
         "proto": {"type": "string"},
         "headers": {"$ref": "#/$defs/headers"},
         "trailers": {"$ref": "#/$defs/headers"},
-        "body": {"$ref": "#/$defs/body"}
+        "body": {"$ref": "#/$defs/body"},
+        "cut": {
+          "type": "object",
+          "description": "Set when the body stopped before its end (not when only the capture limit shortened it).",
+          "required": ["by", "received"],
+          "properties": {
+            "by": {"enum": ["upstream", "client"]},
+            "kind": {"type": "string", "description": "Failure kind that ended it (reset, timeout, canceled…); absent when a reader just closed early."},
+            "message": {"type": "string"},
+            "received": {"type": "integer"},
+            "expected": {"type": "integer", "description": "Declared Content-Length, when known."}
+          }
+        }
       }
     },
     "body": {

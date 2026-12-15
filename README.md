@@ -566,7 +566,7 @@ its JSON Schema; v5 writes `"v": 4` and still reads `"v": 3` records):
   "time": "2026-11-14T14:32:01.123Z", "kind": "http",
   "method": "GET", "url": "https://api.example.com/v1/orders",
   "status": 500, "status_text": "Internal Server Error", "duration_ms": 44.2,
-  "trace": {"dns_ms": 2.1, "tcp_ms": 8.4, "tls_ms": 14.0, "send_ms": 0.2, "wait_ms": 18.9, "recv_ms": 0.6},
+  "timings": {"dns_ms": 2.1, "tcp_ms": 8.4, "tls_ms": 14.0, "send_ms": 0.2, "wait_ms": 18.9, "recv_ms": 0.6},
   "conn": {"id": 1, "reused": false, "tls_version": "TLS 1.3", "alpn": "h2", "cert_days_left": 82},
   "request": {"proto": "HTTP/2.0", "headers": {"Accept": ["*/*"]}},
   "response": {
@@ -586,16 +586,25 @@ its JSON Schema; v5 writes `"v": 4` and still reads `"v": 3` records):
   the wire. When the rendering is shortened `truncated` is `true`; JSON is
   shortened by structure — `"…(+37 more items)"` — and stays valid.
 - In a session, each body also has `raw`: the wire bytes, UTF-8 or base64.
-- `trace` records 6-phase latency (`dns_ms`, `tcp_ms`, `tls_ms`, `send_ms`,
+- `timings` records 6-phase latency (`dns_ms`, `tcp_ms`, `tls_ms`, `send_ms`,
   `wait_ms`, `recv_ms`); `ttft_ms` records time to first body chunk; `conn`
-  records connection reuse, TLS version/cipher/ALPN, and leaf certificate health.
+  records connection reuse, the resolved `dns_addrs`, TLS version/cipher/ALPN
+  and session resumption, and the presented certificate (`cert_sans`, validity,
+  `cert_chain`).
 - `app_error` surfaces application-layer errors hidden inside HTTP 200 responses
   (GraphQL `errors[]`, JSON-RPC `error`, mid-stream SSE/LLM error frames).
 - `meta` extracts zero-leak semantic metadata (`auth` scheme + safe JWT claims,
-  `rate_limit`, `cache`, `cors` mismatch diagnostics, `graphql_op`); `cause`
+  `rate_limit`, `cache`, `cors` mismatch diagnostics, `graphql_op`, and the
+  server's own `server_timing` breakdown from the `Server-Timing` header); `cause`
   links redirects (`redirect_from`, `auth_stripped`) and retries (`retry_of`,
   `attempt`).
-- A failed exchange has `"error": {"kind": …, "message": …}` and no `response`.
+- A failed exchange has `"error": {"kind": …, "message": …, "phase": …}` and no
+  `response`. `phase` is where the upstream request was when it failed (`dns`,
+  `connect`, `tls`, `send`, `wait`, `read`), and `timings`/`conn` show how far
+  it got — a TLS handshake that stalled shows the time spent in `tls_ms`.
+- A body that stopped before its end has `cut`: who ended it (`by`: `upstream`
+  or `client`), the error `kind`, and `received`/`expected` bytes — a download
+  the server reset partway is no longer indistinguishable from a complete one.
   Kinds: `dns`, `refused`, `timeout`, `tls_verify`, `tls_handshake`,
   `client_tls_untrusted`, `reset`, `proxy`, `canceled`, `injected`, `other`.
 - `"rule"` names the mock, fault, map or header rules that touched the exchange.
