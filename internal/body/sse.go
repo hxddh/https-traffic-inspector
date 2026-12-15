@@ -201,23 +201,8 @@ func buildStreamInfo(format string, events []StreamEvent, budget int) *StreamInf
 	}
 
 	// Head + Tail + Error-frame windowing: never drop the tail or error frames.
-	perBudget := max(budget/6, 160)
-	shrinkEv := func(e StreamEvent) StreamEvent {
-		out := StreamEvent{Event: e.Event, ID: e.ID}
-		switch d := e.Data.(type) {
-		case string:
-			if len(d) > perBudget {
-				out.Data = clipUTF8(d, perBudget) + "…"
-			} else {
-				out.Data = d
-			}
-		case nil:
-		default:
-			v, _ := TruncateJSON(d, perBudget)
-			out.Data = v
-		}
-		return out
-	}
+	perBudget := eventBudget(budget)
+	shrinkEv := func(e StreamEvent) StreamEvent { return shrinkEvent(e, perBudget) }
 
 	const headMax, tailMax = 2, 2
 	if len(events) <= headMax+tailMax+1 {
@@ -476,4 +461,74 @@ func FormatStreamText(s *StreamInfo) string {
 		}
 	}
 	return b.String()
+}
+
+// eventBudget is how many bytes each head/tail event's data may take of a
+// stream rendering's budget.
+func eventBudget(budget int) int { return max(budget/6, 160) }
+
+// shrinkEvent fits one event's data within perBudget bytes.
+func shrinkEvent(e StreamEvent, perBudget int) StreamEvent {
+	out := StreamEvent{Event: e.Event, ID: e.ID}
+	switch d := e.Data.(type) {
+	case string:
+		if len(d) > perBudget {
+			out.Data = clipUTF8(d, perBudget) + "…"
+		} else {
+			out.Data = d
+		}
+	case nil:
+	default:
+		v, _ := TruncateJSON(d, perBudget)
+		out.Data = v
+	}
+	return out
+}
+
+// Budgeted returns a copy of a stream summary fitted to a display budget:
+// the assembled text and each head/tail event are shortened as a fresh
+// rendering with that budget would shorten them. Counts, usage, the error
+// and which events are kept are unchanged. It is used to show a summary
+// saved at capture time, which may have been made with a larger budget.
+func (s *StreamInfo) Budgeted(budget int) *StreamInfo {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	if budget > 0 && len(c.Assembled) > budget {
+		cut := clipUTF8(c.Assembled, budget)
+		c.Assembled = cut + fmt.Sprintf("…(+%d bytes)", len(s.Assembled)-len(cut))
+	}
+	per := eventBudget(budget)
+	shrink := func(evs []StreamEvent) []StreamEvent {
+		if evs == nil {
+			return nil
+		}
+		out := make([]StreamEvent, len(evs))
+		for i, e := range evs {
+			e.Data = orderedJSON(e.Data)
+			out[i] = shrinkEvent(e, per)
+		}
+		return out
+	}
+	c.Head, c.Tail = shrink(s.Head), shrink(s.Tail)
+	return &c
+}
+
+// orderedJSON converts event data read back from a record, where JSON
+// objects decode as map[string]any, into the Object form TruncateJSON can
+// shorten. Strings, nil and data already in that form are returned as is.
+func orderedJSON(v any) any {
+	switch v.(type) {
+	case nil, string, Object:
+		return v
+	}
+	b, err := marshalNoEscape(v)
+	if err != nil {
+		return v
+	}
+	if p, err := ParseJSON(b); err == nil {
+		return p
+	}
+	return v
 }

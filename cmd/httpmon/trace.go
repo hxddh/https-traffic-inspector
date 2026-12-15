@@ -140,7 +140,12 @@ func withUpstreamTrace(ctx context.Context) (context.Context, *upstreamTrace) {
 			ut.gotConnAt = time.Now()
 			ut.mu.Unlock()
 		},
-		WroteRequest: func(httptrace.WroteRequestInfo) {
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			// The hook also fires when writing the request failed; only a
+			// complete write moves the request on to waiting for a response.
+			if info.Err != nil {
+				return
+			}
 			ut.mu.Lock()
 			ut.wroteReqAt = time.Now()
 			ut.mu.Unlock()

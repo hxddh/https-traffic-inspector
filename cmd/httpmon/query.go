@@ -535,7 +535,7 @@ func prepareForDisplayWith(e *exchange.Exchange, budget int, unmasked bool) {
 			// capture time was built from its head and tail: re-decoding the
 			// prefix would lose the closing events -- an error frame, the
 			// token usage, the end of the assembled text. Keep the saved one.
-			e.Response.Body.Stream = savedStream
+			e.Response.Body.Stream = savedStream.Budgeted(budget)
 			e.Response.Body.Truncated = true
 			if savedStream.Error != "" {
 				hint = savedStream.Error

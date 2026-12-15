@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -242,5 +244,61 @@ func TestPrepareForDisplay_KeepsSavedStreamOfTruncatedBody(t *testing.T) {
 	st := e.Response.Body.Stream
 	if st == nil || st.Error != "TAILERRORMARK" || st.Usage["output_tokens"] != 2222 {
 		t.Fatalf("stream after display = %+v, want the saved error and usage", st)
+	}
+}
+
+// Review finding: WroteRequest also fires when writing the request failed.
+// A failed upload must be classified as "send", not "wait".
+func TestUpstreamTrace_FailedUploadIsSend(t *testing.T) {
+	ctx, ut := withUpstreamTrace(context.Background())
+	ct := httptrace.ContextClientTrace(ctx)
+	ct.GotConn(httptrace.GotConnInfo{})
+	ct.WroteRequest(httptrace.WroteRequestInfo{Err: syscall.ECONNRESET})
+	if phase, _, _ := ut.failed(time.Now()); phase != "send" {
+		t.Errorf("failed upload phase = %q, want send", phase)
+	}
+	// A complete write still moves on to waiting.
+	ctx2, ut2 := withUpstreamTrace(context.Background())
+	ct2 := httptrace.ContextClientTrace(ctx2)
+	ct2.GotConn(httptrace.GotConnInfo{})
+	ct2.WroteRequest(httptrace.WroteRequestInfo{})
+	if phase, _, _ := ut2.failed(time.Now()); phase != "wait" {
+		t.Errorf("after a complete write phase = %q, want wait", phase)
+	}
+}
+
+// Review finding: a saved stream summary is shown within the display budget
+// of the query, not the one it was captured with.
+func TestPrepareForDisplay_SavedStreamRespectsBudget(t *testing.T) {
+	big := strings.Repeat("A", 20000)
+	saved := &body.StreamInfo{Format: "sse", Events: 3000, Error: "E", Usage: map[string]int64{"output_tokens": 9},
+		Assembled: big,
+		// As read back from a record: JSON objects decode as map[string]any.
+		Tail: []body.StreamEvent{{Data: map[string]any{"text": big}}, {Data: big}}}
+	e := &exchange.Exchange{
+		Status:  200,
+		Request: exchange.Message{Headers: exchange.Headers{}},
+		Response: &exchange.Message{
+			Headers: exchange.Headers{"Content-Type": {"text/event-stream"}},
+			Body: &body.Rendered{Size: 5 << 20, Stream: saved, Truncated: true,
+				Raw: body.NewRaw([]byte("data: {}\n\n"), true)},
+		},
+	}
+	prepareForDisplayWith(e, 600, false)
+	st := e.Response.Body.Stream
+	if st.Error != "E" || st.Usage["output_tokens"] != 9 || len(st.Tail) != 2 {
+		t.Fatalf("lost saved metadata: %+v", st)
+	}
+	if len(st.Assembled) > 700 {
+		t.Errorf("assembled text is %d bytes, want it within the 600-byte budget", len(st.Assembled))
+	}
+	for i, ev := range st.Tail {
+		b, _ := json.Marshal(ev.Data)
+		if len(b) > 400 {
+			t.Errorf("tail event %d is %d bytes after budgeting: %.80s…", i, len(b), b)
+		}
+	}
+	if saved.Assembled != big {
+		t.Error("budgeting must not modify the saved summary")
 	}
 }
