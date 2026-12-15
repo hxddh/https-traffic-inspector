@@ -159,6 +159,7 @@ type bodyView struct {
 	RawTruncated bool      // Raw is only a prefix of the body
 	Size         int64     // bytes seen on the wire
 	FirstByteAt  time.Time // when the first body chunk arrived
+	End          bodyEnd   // why the body stopped short, if it did
 }
 
 // logRequestFacts reports a request and returns its ID, with the facts a
@@ -277,9 +278,26 @@ func onResponseBody(reqID int, f *responseFacts, v bodyView) {
 
 // logFailure reports an exchange that will get no response.
 func logFailure(reqID int, f *requestFacts, err error) {
+	logFailureTraced(reqID, f, err, nil)
+}
+
+// logFailureTraced records a failed upstream request together with how far
+// it got: the phase it failed in, the time spent in each phase reached, and
+// what is known of the connection (the address dialled, TLS parameters, or
+// the certificate chain that failed verification).
+func logFailureTraced(reqID int, f *requestFacts, err error, tr *upstreamTrace) {
 	dur := requestDuration(reqID)
 	info := exchange.Describe(err, f.rawURL)
-	captures.addFailure(reqID, info, dur, failedCertConn(err, f.startTime))
+	phase, timings, conn := tr.failed(f.startTime)
+	info.Phase = phase
+	if certs := failedCertConn(err, f.startTime); certs != nil {
+		if conn == nil {
+			conn = certs
+		} else {
+			mergeCertInfo(conn, certs)
+		}
+	}
+	captures.addFailure(reqID, info, dur, conn, timings)
 	currentSink().failed(reqID, f, info, dur)
 }
 

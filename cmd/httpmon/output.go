@@ -242,7 +242,11 @@ func (textSink) responseBody(id int, f *responseFacts, v bodyView) {
 
 func (textSink) failed(id int, f *requestFacts, err *exchange.Error, dur time.Duration) {
 	var b strings.Builder
-	b.WriteString("\n" + paint(colRed, fmt.Sprintf("=== RESPONSE #%d FAILED: %s (%s) ===", id, err.Kind, dur.Round(time.Millisecond))) + "\n")
+	kind := err.Kind
+	if err.Phase != "" && err.Phase != err.Kind {
+		kind += " during " + err.Phase
+	}
+	b.WriteString("\n" + paint(colRed, fmt.Sprintf("=== RESPONSE #%d FAILED: %s (%s) ===", id, kind, dur.Round(time.Millisecond))) + "\n")
 	b.WriteString(textsafe.Terminal(err.Message) + "\n\n")
 	b.WriteString(endLine(id))
 	emitText(b.String())

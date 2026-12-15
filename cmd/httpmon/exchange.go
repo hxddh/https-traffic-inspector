@@ -22,6 +22,9 @@ type capturedResponse struct {
 	// failConn describes the certificate chain the server presented when the
 	// exchange failed because that chain did not verify.
 	failConn *exchange.ConnInfo
+	// failTimings are the phases a failed exchange got through, the last
+	// counted up to the failure.
+	failTimings *exchange.Timings
 	// ws holds the messages of an upgraded WebSocket connection, and
 	// wsDropped how many more were not kept.
 	ws        []wsMessage
@@ -87,8 +90,8 @@ func (j *exchangeJoiner) addResponse(id int, rs capturedResponse) {
 
 // addFailure records that an exchange got no response. It completes once the
 // request half arrives, so a failed exchange is recorded like any other.
-func (j *exchangeJoiner) addFailure(id int, info *exchange.Error, dur time.Duration, conn *exchange.ConnInfo) {
-	j.addResponse(id, capturedResponse{facts: responseFacts{duration: dur}, err: info, failConn: conn})
+func (j *exchangeJoiner) addFailure(id int, info *exchange.Error, dur time.Duration, conn *exchange.ConnInfo, timings *exchange.Timings) {
+	j.addResponse(id, capturedResponse{facts: responseFacts{duration: dur}, err: info, failConn: conn, failTimings: timings})
 }
 
 // drop abandons an exchange that will never complete, such as one whose

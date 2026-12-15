@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -66,6 +68,7 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 		Rule:     ruleLabel(id),
 	}
 	e.Request.Body, _ = renderBody(r.facts.headers, r.body, forRecord)
+	e.Request.Cut = bodyCut(r.body, false)
 	gqlOp := ""
 	if e.Request.Body != nil {
 		gqlOp = e.Request.Body.GraphQLOp
@@ -73,6 +76,7 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 	if rs.err != nil {
 		e.Error = rs.err
 		e.Conn = rs.failConn
+		e.Timings = rs.failTimings
 		e.Meta = exchange.ExtractMeta(r.facts.method, r.facts.headers, nil, 0, r.facts.startTime, gqlOp)
 		return e
 	}
@@ -92,6 +96,7 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 	}
 	var hint string
 	resp.Body, hint = renderBody(f.headers, rs.body, forRecord)
+	resp.Cut = bodyCut(rs.body, true)
 	if resp.Body != nil && resp.Body.Stream != nil && !rs.body.FirstByteAt.IsZero() && !r.facts.startTime.IsZero() {
 		ttft := millis(rs.body.FirstByteAt.Sub(r.facts.startTime))
 		if ttft >= 0 {
@@ -270,4 +275,34 @@ func (s *stats) final(pending []exchange.Pending) *exchange.Digest {
 		d.ByClass = map[string]int{}
 	}
 	return &d
+}
+
+// bodyCut describes a body that stopped short, attributing it to the side
+// that ended it. For a response, a read error is the upstream's doing unless
+// it is the cancellation that follows the client hanging up; a reader that
+// closed early is the client. For a request body it is the other way round:
+// a read error comes from the client's upload, an early close from the
+// upstream (one that answered before reading the whole request).
+func bodyCut(v bodyView, response bool) *exchange.BodyCut {
+	end := v.End
+	if end.err == nil && !end.closedEarly {
+		return nil
+	}
+	c := &exchange.BodyCut{Received: v.Size}
+	if end.expect > 0 {
+		c.Expected = end.expect
+	}
+	upstream, client := "upstream", "client"
+	if !response {
+		upstream, client = client, upstream
+	}
+	switch {
+	case end.err == nil:
+		c.By = client
+	case errors.Is(end.err, context.Canceled):
+		c.By, c.Kind = "client", exchange.KindCanceled
+	default:
+		c.By, c.Kind, c.Message = upstream, exchange.Classify(end.err), textsafe.Line(end.err.Error())
+	}
+	return c
 }

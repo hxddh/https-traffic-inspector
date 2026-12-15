@@ -4,6 +4,53 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.2.0] - 2026-12-15
+
+Sees further into every exchange — above all the ones that go wrong. No new
+flags or subcommands; every addition is an optional field, and existing
+fields keep their meaning.
+
+### Added
+
+- **A timeline for failed requests.** A failed exchange now records the phase
+  it failed in (`error.phase`: `dns`, `connect`, `tls`, `send`, `wait`,
+  `read`) with the `timings` and `conn` it got as far as, where before it had
+  neither. A TLS handshake that stalls shows up as `canceled during tls` with
+  the seconds spent in `tls_ms`; a server that accepts but never answers as
+  `during wait`; a refused port with the address that was dialled.
+- **Bodies that break off are recorded as such.** A request or response body
+  that stopped before its end gets `cut`: who ended it (`upstream` or
+  `client`), the error kind and message, and `received`/`expected` bytes. A
+  download the server reset partway used to look like a complete `200` with a
+  `truncated` flag shared with the ordinary capture limit; it now reads
+  `[response cut by upstream (reset) after 1000 B of 97 KB]`, and
+  `--diagnose` lists such bodies under "Bodies cut short". A client that
+  hangs up is attributed to the client, not the server.
+- **The server's own timing.** The `Server-Timing` response header is parsed
+  into `meta.server_timing` (name, `dur_ms`, `desc`) and shown in
+  `query --id` beside httpmon's phase timings — also for sessions recorded by
+  earlier versions.
+- **More of the connection.** `conn.dns_addrs` lists what the host resolved
+  to (`remote_addr` is the one dialled) and `conn.tls_resumed` marks a resumed
+  TLS session.
+- **HAR export carries the TLS state** (`_tls`: protocol, cipher, ALPN,
+  resumption, certificate subject, issuer, SANs, validity, chain), a body
+  `_cut`, and the failure phase in `_error`.
+
+### Fixed
+
+- **`query` and MCP lost the end of large streams.** For an SSE/NDJSON body
+  bigger than the capture limit, re-rendering the kept prefix dropped the
+  closing error frame, the token usage and the tail that the live output and
+  the record had. The summary saved at capture time is now kept.
+- **HAR timings follow the spec.** `connect` includes the TLS handshake (as
+  HAR 1.2 defines it, with `ssl` reported as its part), and time no phase
+  accounts for is reported as `blocked`, so the phases add up to the entry's
+  `time`.
+- **`--format har --diagnose`** printed invalid JSON (a HAR preamble followed
+  by the text report); the combination is now refused, like `--follow`.
+- The README showed phase timings under `trace`; records call it `timings`.
+
 ## [5.1.0] - 2026-12-02
 
 ### Added
