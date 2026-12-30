@@ -129,7 +129,7 @@ CI 目前没有漏洞扫描：在夜间任务里加 `govulncheck`，并启用 De
 | D6 | JSON-RPC 请求摘要只有 `POST /rpc → 200` | 多个 RPC / MCP 调用在列表里无法区分 | `meta.rpc_method`（MCP 的 `tools/call` 附工具名），显示在摘要行 | 中 |
 | D7 | gzip 压缩的 gRPC 消息显示 `undecoded: true` | 整条消息内容 | 按 `grpc-encoding` 解压后再解码 | 中 |
 | D8 | 50 KB 的 JSON 压成 93 B，记录里只有 93 | 解压后大小与压缩比 | `body.decoded_size` | 中 |
-| D9 | `103 Early Hints` 没有记录，也没有转发给客户端 | 临时响应及其时间 | `informational[]`，并转发（同属 B 组保真问题） | 中 |
+| D9 | `103 Early Hints` 没有记录；从代码看也不会转发给客户端（走查） | 临时响应及其时间 | `informational[]`，并转发（同属 B 组保真问题） | 中 |
 | D10 | `Cache-Control: no-store`、`ETag`、`SameSite=None` 缺 `Secure` 均无提示；HAR 的 `cookies` 为空 | 为什么没缓存、cookie 为什么会被浏览器拒收 | `meta.cache_policy`、`meta.cookies[].problem`（不含值）；填充 HAR `cookies` | 中 |
 
 另外三项来自走查，未构造实测：
@@ -152,7 +152,7 @@ CI 目前没有漏洞扫描：在夜间任务里加 `govulncheck`，并启用 De
 
 ---
 
-## 第四部分：v5.3.0 其他能力（E）
+## 第四部分：其他能力（E）
 
 1. **`--fail-on cut` / `--status cut`**：5.2 能记录中断的 body，但无法用它判定失败。`error` 的含义不变。
 2. **WebSocket 规则**：`--map` 与请求 `--header` 对握手生效（现为 README 声明的限制）。
