@@ -623,7 +623,7 @@ func TestReplay_StatusAndBodyDiff(t *testing.T) {
 	f.Close()
 
 	// Replay with target override.
-	code := replayFile(replayPath, target.URL, 0, false)
+	code := replayFile(replayPath, target.URL, 0, 0, false)
 	// We don't assert code == 0 because the body diff causes no error exit,
 	// and status matched so code should be 0.
 	if code != 0 {
@@ -632,7 +632,7 @@ func TestReplay_StatusAndBodyDiff(t *testing.T) {
 }
 
 func TestReplay_MissingFile(t *testing.T) {
-	code := replayFile("/nonexistent/path.ndjson", "", 0, false)
+	code := replayFile("/nonexistent/path.ndjson", "", 0, 0, false)
 	if code == 0 {
 		t.Error("expected non-zero exit for missing file")
 	}
@@ -649,7 +649,7 @@ func TestReplay_MalformedNDJSON(t *testing.T) {
 
 	// Should not panic; malformed lines are skipped with an error count.
 	// Returns 1 because errs > 0.
-	code := replayFile(f.Name(), "", 0, false)
+	code := replayFile(f.Name(), "", 0, 0, false)
 	if code != 1 {
 		t.Errorf("expected exit code 1 for malformed NDJSON, got %d", code)
 	}
@@ -1040,7 +1040,7 @@ func TestSpliceWebSocket(t *testing.T) {
 	spliceDone := make(chan struct{})
 	go func() {
 		defer close(spliceDone)
-		spliceWebSocket(proxyUpConn, req, proxyClientConn, bw, br, 0, nil)
+		spliceWebSocket(proxyUpConn, req, proxyClientConn, bw, br, 0, nil, nil, nil)
 	}()
 
 	// Client side: read the forwarded 101.
@@ -1142,7 +1142,7 @@ func TestHAR_WriteFile(t *testing.T) {
 				HTTPVersion: "HTTP/1.1",
 				Headers:     []exchange.HARNameValue{},
 				QueryString: []exchange.HARNameValue{},
-				Cookies:     []exchange.HARNameValue{},
+				Cookies:     []exchange.HARCookie{},
 				HeadersSize: -1,
 				BodySize:    -1,
 			},
@@ -1151,7 +1151,7 @@ func TestHAR_WriteFile(t *testing.T) {
 				StatusText:  "OK",
 				HTTPVersion: "HTTP/1.1",
 				Headers:     []exchange.HARNameValue{},
-				Cookies:     []exchange.HARNameValue{},
+				Cookies:     []exchange.HARCookie{},
 				Content:     exchange.HARContent{Size: 2, MimeType: "text/plain", Text: "hi"},
 				RedirectURL: "",
 				HeadersSize: -1,

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -24,6 +25,18 @@ import (
 type HARNameValue struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
+}
+
+// HARCookie is a cookie sent or set.
+type HARCookie struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Path     string `json:"path,omitempty"`
+	Domain   string `json:"domain,omitempty"`
+	Expires  string `json:"expires,omitempty"`
+	HTTPOnly bool   `json:"httpOnly,omitempty"`
+	Secure   bool   `json:"secure,omitempty"`
+	SameSite string `json:"sameSite,omitempty"`
 }
 
 // HARPostData is a request body.
@@ -50,7 +63,7 @@ type HARRequest struct {
 	HTTPVersion string         `json:"httpVersion"`
 	Headers     []HARNameValue `json:"headers"`
 	QueryString []HARNameValue `json:"queryString"`
-	Cookies     []HARNameValue `json:"cookies"`
+	Cookies     []HARCookie    `json:"cookies"`
 	PostData    *HARPostData   `json:"postData,omitempty"`
 	HeadersSize int            `json:"headersSize"`
 	BodySize    int64          `json:"bodySize"`
@@ -62,7 +75,7 @@ type HARResponse struct {
 	StatusText  string         `json:"statusText"`
 	HTTPVersion string         `json:"httpVersion"`
 	Headers     []HARNameValue `json:"headers"`
-	Cookies     []HARNameValue `json:"cookies"`
+	Cookies     []HARCookie    `json:"cookies"`
 	Content     HARContent     `json:"content"`
 	RedirectURL string         `json:"redirectURL"`
 	HeadersSize int            `json:"headersSize"`
@@ -161,12 +174,12 @@ func ToHAR(e *Exchange) HAREntry {
 			HTTPVersion: protoOr(e.Request.Proto),
 			Headers:     harHeaders(e.Request.Headers),
 			QueryString: harQuery(e.URL),
-			Cookies:     []HARNameValue{},
+			Cookies:     harCookies(e.Request.Headers.HTTP()),
 			HeadersSize: -1,
 		},
 		Response: HARResponse{
 			Headers:     []HARNameValue{},
-			Cookies:     []HARNameValue{},
+			Cookies:     []HARCookie{},
 			Content:     HARContent{MimeType: "x-unknown"},
 			HeadersSize: -1,
 			BodySize:    -1,
@@ -219,6 +232,7 @@ func ToHAR(e *Exchange) HAREntry {
 	h.Response.StatusText = e.StatusText
 	h.Response.HTTPVersion = protoOr(r.Proto)
 	h.Response.Headers = harHeaders(r.Headers)
+	h.Response.Cookies = harSetCookies(r.Headers.HTTP())
 	if loc := r.Headers.HTTP().Get("Location"); loc != "" {
 		h.Response.RedirectURL = loc
 	}
@@ -264,6 +278,37 @@ func ToHAR(e *Exchange) HAREntry {
 	return h
 }
 
+// harCookies lists the cookies a request sent.
+func harCookies(h http.Header) []HARCookie {
+	out := []HARCookie{}
+	for _, line := range h.Values("Cookie") {
+		for _, p := range strings.Split(line, ";") {
+			if name, v, ok := strings.Cut(strings.TrimSpace(p), "="); ok && name != "" {
+				out = append(out, HARCookie{Name: name, Value: v})
+			}
+		}
+	}
+	return out
+}
+
+// harSetCookies lists the cookies a response set.
+func harSetCookies(h http.Header) []HARCookie {
+	out := []HARCookie{}
+	for _, v := range h.Values("Set-Cookie") {
+		c, ok := parseSetCookie(v)
+		if !ok {
+			continue
+		}
+		hc := HARCookie{Name: c.name, Value: c.value, Path: c.attrs["path"], Domain: c.attrs["domain"],
+			Secure: c.has("secure"), HTTPOnly: c.has("httponly"), SameSite: c.attrs["samesite"]}
+		if t, err := http.ParseTime(c.attrs["expires"]); err == nil {
+			hc.Expires = t.UTC().Format(time.RFC3339)
+		}
+		out = append(out, hc)
+	}
+	return out
+}
+
 func protoOr(p string) string {
 	if p == "" {
 		return "HTTP/1.1"
@@ -287,6 +332,10 @@ func harTimings(e *Exchange) HARTimings {
 		Send:    t.SendMs,
 		Wait:    t.WaitMs,
 		Receive: t.RecvMs,
+	}
+	if e.WebSocket != nil {
+		// The phases are the handshake's; the rest is the open connection.
+		h.Receive = max(0, e.DurationMs-(h.DNS+h.Connect+h.Send+h.Wait))
 	}
 	if rest := e.DurationMs - (h.DNS + h.Connect + h.Send + h.Wait + h.Receive); rest >= 0.001 {
 		h.Blocked = math.Round(rest*1000) / 1000

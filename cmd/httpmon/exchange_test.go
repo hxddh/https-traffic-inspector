@@ -167,7 +167,7 @@ func TestReplay_TruncatedRecordingComparesPrefix(t *testing.T) {
 		Status: 200, StatusText: "200 OK",
 		RespBody: "hello world", RespBodyTruncated: true,
 	})
-	if code := replayFile(path, "", 0, true); code != 0 {
+	if code := replayFile(path, "", 0, 0, true); code != 0 {
 		t.Errorf("code = %d, want 0: the recorded prefix matches", code)
 	}
 }
@@ -238,7 +238,16 @@ func TestForward_ResponseLoggedWhenCopyStopsBeforeEOF(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, upstream.URL+"/", nil)
 	req.RequestURI = ""
-	forwardRequest(failingWriter{httptest.NewRecorder()}, req, upstreamClient, false)
+	func() {
+		// The server in front of the handler takes this as "drop the
+		// connection": the client must not see a cut body as a whole one.
+		defer func() {
+			if r := recover(); r != http.ErrAbortHandler {
+				t.Errorf("recovered %v, want http.ErrAbortHandler", r)
+			}
+		}()
+		forwardRequest(failingWriter{httptest.NewRecorder()}, req, upstreamClient, false)
+	}()
 
 	entries := mem.entries()
 	if len(entries) != 1 {

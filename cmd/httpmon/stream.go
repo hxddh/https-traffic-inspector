@@ -41,19 +41,46 @@ type bodySampler struct {
 	firstByte time.Time
 	overflow  bool
 	fired     bool
+
+	created  time.Time
+	lastRead time.Time // when the last Read returned
+	flow     bodyFlow
+}
+
+// bodyFlow is how a body's bytes arrived over time.
+type bodyFlow struct {
+	elapsed  time.Duration // from the start of the body to its end
+	gap      time.Duration // the longest wait for more of it
+	gapAt    int64         // bytes seen before that wait
+	byReader bool          // it was the body's reader that paused, not its source
+	lastByte time.Time
 }
 
 func newBodySampler(rc io.ReadCloser, limit int, expect int64, keepTail bool, onDone func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time, end bodyEnd)) *bodySampler {
-	return &bodySampler{rc: rc, limit: limit, expect: expect, keepTail: keepTail, onDone: onDone}
+	return &bodySampler{created: time.Now(), rc: rc, limit: limit, expect: expect, keepTail: keepTail, onDone: onDone}
 }
 
 func (s *bodySampler) Read(p []byte) (int, error) {
+	asked := time.Now()
 	n, err := s.rc.Read(p)
+	got := time.Now()
+	s.mu.Lock()
+	if wait := got.Sub(asked); wait > s.flow.gap {
+		s.flow.gap, s.flow.gapAt, s.flow.byReader = wait, s.total, false
+	}
+	if !s.lastRead.IsZero() {
+		if pause := asked.Sub(s.lastRead); pause > s.flow.gap {
+			s.flow.gap, s.flow.gapAt, s.flow.byReader = pause, s.total, true
+		}
+	}
+	s.lastRead = got
+	s.mu.Unlock()
 	if n > 0 {
 		s.mu.Lock()
 		if s.total == 0 {
-			s.firstByte = time.Now()
+			s.firstByte = got
 		}
+		s.flow.lastByte = got
 		s.total += int64(n)
 		var over []byte
 		if room := s.limit - s.buf.Len(); room > 0 {
@@ -111,6 +138,7 @@ func (s *bodySampler) fire(reachedEOF bool, readErr error) {
 		return
 	}
 	s.fired = true
+	s.flow.elapsed = time.Since(s.created)
 	raw := make([]byte, s.buf.Len())
 	copy(raw, s.buf.Bytes())
 	var tail []byte
@@ -177,16 +205,18 @@ func sampleBodyFor(bodyp *io.ReadCloser, h http.Header, length int64, limit int,
 	ct := h.Get("Content-Type")
 	uncompressedStream := len(body.SplitEncodings(h.Get("Content-Encoding"))) == 0 &&
 		(body.IsSSE(ct) || body.IsNDJSON(ct)) && limit > 0
-	*bodyp = newBodySampler(*bodyp, limit, length, uncompressedStream, func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time, end bodyEnd) {
+	var s *bodySampler
+	s = newBodySampler(*bodyp, limit, length, uncompressedStream, func(raw, tail []byte, tailCut, incomplete bool, total int64, firstByte time.Time, end bodyEnd) {
 		var stitched []byte
 		if len(tail) > 0 && uncompressedStream {
 			stitched = stitchStreamSample(ct, raw, tail, tailCut)
 		}
 		v := decodeBody(h, raw, stitched, incomplete)
 		v.Raw, v.StreamSample, v.RawTruncated, v.Size, v.FirstByteAt = raw, stitched, incomplete, total, firstByte
-		v.End = end
+		v.End, v.Flow = end, s.flow
 		onDone(v)
 	})
+	*bodyp = s
 }
 
 func stitchStreamSample(ct string, raw, tail []byte, tailCut bool) []byte {
@@ -270,6 +300,10 @@ func captureLimitFor(h http.Header, status int, isRequest bool) int {
 	_, isMulti := body.MultipartBoundary(ct)
 	switch {
 	case summaryMode && !tuiMode:
+		if isRequest && body.LooksLikeJSONType(ct) && !encoded {
+			// Enough to name the call of a JSON-RPC request.
+			return min(rpcCaptureMax, captureMaxBody)
+		}
 		if !isRequest && (body.IsSSE(ct) || body.IsNDJSON(ct)) {
 			return captureMaxBody
 		}
@@ -297,6 +331,9 @@ func captureLimitFor(h http.Header, status int, isRequest bool) int {
 	}
 	return displayMaxBody
 }
+
+// rpcCaptureMax bounds how much of a JSON request the summary looks at.
+const rpcCaptureMax = 64 << 10
 
 // decodeBody turns captured bytes into a printable view, decoding
 // Content-Encoding when possible. incomplete reports that raw is only a prefix

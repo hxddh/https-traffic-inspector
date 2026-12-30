@@ -41,8 +41,13 @@ type Exchange struct {
 	Timings *Timings  `json:"timings,omitempty"`
 	Conn    *ConnInfo `json:"conn,omitempty"`
 
-	Request  Message  `json:"request"`
-	Response *Message `json:"response,omitempty"`
+	// Client is the connection the request arrived on.
+	Client *ClientInfo `json:"client,omitempty"`
+
+	Request Message `json:"request"`
+	// Informational lists the 1xx responses that preceded Response.
+	Informational []Interim `json:"informational,omitempty"`
+	Response      *Message  `json:"response,omitempty"`
 	// Error is set, and Response is nil, when no response came.
 	Error *Error `json:"error,omitempty"`
 	// AppError is set when an HTTP 2xx response carries a protocol-level
@@ -70,6 +75,8 @@ type Exchange struct {
 	// Ref locates the exchange in the session it was read from, for
 	// reading it back in full. It is not part of the record.
 	Ref int `json:"-"`
+
+	identity [32]byte // see Identify
 }
 
 // Timings breaks down an exchange's duration into phases, in milliseconds.
@@ -109,6 +116,38 @@ type ConnInfo struct {
 	// is still recorded, so a missing intermediate or an untrusted root can
 	// be told apart.
 	CertChain []CertRef `json:"cert_chain,omitempty"`
+	// IdleMs is how long a reused connection had been idle.
+	IdleMs float64 `json:"idle_ms,omitempty"`
+	// Attempts lists the addresses dialled, when more than one was tried.
+	Attempts []DialAttempt `json:"attempts,omitempty"`
+}
+
+// ClientInfo describes a client's connection to httpmon. Requests with the
+// same ConnID came over one connection, so from one process.
+type ClientInfo struct {
+	ConnID int    `json:"conn_id"`
+	Addr   string `json:"addr,omitempty"`
+	// TLSName is the server name the client asked for in its TLS handshake,
+	// when it differs from the host it connected to.
+	TLSName string `json:"tls_name,omitempty"`
+}
+
+// Interim is a 1xx response, AtMs after the request started.
+type Interim struct {
+	Status  int     `json:"status"`
+	AtMs    float64 `json:"at_ms"`
+	Headers Headers `json:"headers,omitempty"`
+}
+
+// DialAttempt is one address tried while connecting.
+type DialAttempt struct {
+	Addr string `json:"addr"`
+	// StartMs is when it started, after the first attempt did.
+	StartMs float64 `json:"start_ms"`
+	Ms      float64 `json:"ms"`
+	// Error is the kind of failure, or "abandoned" when another address
+	// connected first. Empty for the one that connected.
+	Error string `json:"error,omitempty"`
 }
 
 // CertRef names one certificate of a presented chain.
@@ -151,6 +190,11 @@ type TunnelInfo struct {
 	Target    string `json:"target"`
 	BytesUp   int64  `json:"bytes_up"`
 	BytesDown int64  `json:"bytes_down"`
+	// Open marks a tunnel still open when the run ended.
+	Open bool `json:"open,omitempty"`
+	// Unused marks a tunnel the client closed after its TLS handshake
+	// without sending a request.
+	Unused bool `json:"unused,omitempty"`
 }
 
 // Message is one side of an exchange.
@@ -245,10 +289,20 @@ func FormatTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05
 // caller for the medium it is written to.
 func (e *Exchange) SummaryLine() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "#%d %s %s → ", e.ID, e.Method, ShortURL(e.URL))
+	fmt.Fprintf(&b, "#%d %s %s", e.ID, e.Method, ShortURL(e.URL))
+	if e.Meta != nil && e.Meta.RPCMethod != "" {
+		// Every call of a JSON-RPC API has the same URL.
+		fmt.Fprintf(&b, " (%s)", e.Meta.RPCMethod)
+	}
+	b.WriteString(" → ")
 	dur := formatMs(e.DurationMs)
 	switch {
+	case e.Tunnel != nil && e.Tunnel.Unused:
+		fmt.Fprintf(&b, "closed after the TLS handshake, no request sent (%s)", dur)
 	case e.Kind == "tunnel" && e.Tunnel != nil:
+		if e.Tunnel.Open {
+			b.WriteString("still open: ")
+		}
 		fmt.Fprintf(&b, "tunnel (%s↑ %s↓, %s)", formatSize(e.Tunnel.BytesUp), formatSize(e.Tunnel.BytesDown), dur)
 	case e.Error != nil:
 		if e.Error.Phase != "" && e.Error.Phase != e.Error.Kind {
@@ -309,6 +363,9 @@ func (e *Exchange) SummaryLine() string {
 	if e.Response != nil && e.Response.Cut != nil {
 		fmt.Fprintf(&b, " [%s]", e.Response.Cut.Describe("response"))
 	}
+	if s := stallNote(e); s != "" {
+		fmt.Fprintf(&b, " [%s]", s)
+	}
 	if e.Conn != nil && e.Conn.CertDaysLeft != nil && *e.Conn.CertDaysLeft <= 7 {
 		fmt.Fprintf(&b, " [cert %dd]", *e.Conn.CertDaysLeft)
 	}
@@ -328,6 +385,19 @@ func (e *Exchange) SummaryLine() string {
 		}
 	}
 	return b.String()
+}
+
+// stallNote reports a download the upstream paused partway through. An event
+// stream pauses by nature, and so is never called stalled.
+func stallNote(e *Exchange) string {
+	if e.Response == nil || e.Response.Body == nil || e.Response.Body.Stream != nil || e.WebSocket != nil {
+		return ""
+	}
+	f := e.Response.Body.Flow
+	if f == nil || f.GapBy != "upstream" || f.GapAt == 0 || f.MaxGapMs < 1000 {
+		return ""
+	}
+	return fmt.Sprintf("stalled %s at %s", formatMs(f.MaxGapMs), formatSize(f.GapAt))
 }
 
 func slowBottleneck(e *Exchange) string {
@@ -454,7 +524,7 @@ func (d *Digest) Add(e *Exchange) {
 	}
 	d.Total++
 	switch {
-	case e.Kind == "tunnel":
+	case e.Kind == "tunnel" || e.Tunnel != nil:
 		d.Tunnels++
 		return
 	case e.Error != nil:

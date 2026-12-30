@@ -150,7 +150,7 @@ func TestMetaAndCausalTracker(t *testing.T) {
 	reqH := Headers{"Authorization": {jwt}, "Origin": {"https://app.example.com"}}.HTTP()
 	respH := Headers{"Access-Control-Allow-Origin": {"*"}, "Access-Control-Allow-Credentials": {"true"}, "Retry-After": {"15"}, "CF-Cache-Status": {"HIT"}}.HTTP()
 	now := mustTime("2026-11-20T00:00:00Z")
-	m := ExtractMeta("GET", reqH, respH, 401, now, "query GetViewer")
+	m := ExtractMeta("GET", "https://api.example.com/graphql", reqH, respH, 401, now, &body.Rendered{GraphQLOp: "query GetViewer"})
 	if m == nil || m.Auth == nil || !m.Auth.Expired || m.Auth.Subject != "usr_42" || m.Auth.Alg != "HS256" {
 		t.Fatalf("auth meta = %+v", m)
 	}

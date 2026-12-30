@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -59,7 +60,7 @@ const (
 //
 // Exit codes: 0 = clean, 1 = read/parse failure, 2 = differences found while
 // failOnDiff is set (so CI can gate on it).
-func replayFile(arg, targetBase string, delayBetween time.Duration, failOnDiff bool) int {
+func replayFile(arg, targetBase string, delayBetween, timeout time.Duration, failOnDiff bool) int {
 	files, err := sessionFiles(arg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "httpmon replay: %v\n", err)
@@ -100,7 +101,7 @@ func replayFile(arg, targetBase string, delayBetween time.Duration, failOnDiff b
 		if n > 0 && delayBetween > 0 {
 			time.Sleep(delayBetween)
 		}
-		res := replayExchange(client, e, targetBase)
+		res := replayWithTimeout(timeout, client, e, targetBase)
 		if res.Differs() {
 			diffs++
 		}
@@ -142,17 +143,19 @@ func rebase(u, targetBase string) string {
 	return strings.TrimRight(targetBase, "/") + rest
 }
 
-// replayExchange re-sends one recorded exchange byte for byte and compares
-// the response after removing its Content-Encoding.
-func replayExchange(client *http.Client, e *exchange.Exchange, targetBase string) replayResult {
-	return replayExchangeOpt(client, e, targetBase, true)
+// replayWithTimeout replays e, reporting the outcome, and gives up after
+// timeout; 0 means no limit.
+func replayWithTimeout(timeout time.Duration, client *http.Client, e *exchange.Exchange, targetBase string) replayResult {
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return replayExchangeOpt(ctx, client, e, targetBase, true)
 }
 
-func replayExchangeQuiet(client *http.Client, e *exchange.Exchange, targetBase string) replayResult {
-	return replayExchangeOpt(client, e, targetBase, false)
-}
-
-func replayExchangeOpt(client *http.Client, e *exchange.Exchange, targetBase string, emit bool) replayResult {
+func replayExchangeOpt(ctx context.Context, client *http.Client, e *exchange.Exchange, targetBase string, emit bool) replayResult {
 	res := replayResult{ID: e.ID, Session: e.Session, Method: e.Method, RecordedStatus: e.Status}
 	replayURL := rebase(e.URL, targetBase)
 	res.URL = replayURL
@@ -207,7 +210,7 @@ func replayExchangeOpt(client *http.Client, e *exchange.Exchange, targetBase str
 		// A cleartext gRPC server speaks only HTTP/2.
 		c = h2cClient
 	}
-	resp, dur, err := sendReplay(c, e.Method, replayURL, reqHeader, reqBody)
+	resp, dur, err := sendReplay(ctx, c, e.Method, replayURL, reqHeader, reqBody)
 	res.DurationMs = dur.Milliseconds()
 	if err != nil {
 		res.Err = err.Error()
@@ -218,6 +221,13 @@ func replayExchangeOpt(client *http.Client, e *exchange.Exchange, targetBase str
 	}
 	defer resp.Body.Close()
 	raw, overflow := readCapped(resp.Body)
+	if ctx.Err() != nil {
+		res.Err = "response body: " + ctx.Err().Error()
+		if emit {
+			emitReplayResult(res, "")
+		}
+		return res
+	}
 
 	res.ActualStatus = resp.StatusCode
 	res.StatusMatch = resp.StatusCode == e.Status
@@ -264,12 +274,12 @@ func hasSensitiveHeader(h http.Header) bool {
 
 // sendReplay sends one replayed request. Hop-by-hop headers and framing are
 // left to the transport, as they would be for any new request.
-func sendReplay(client *http.Client, method, u string, h http.Header, reqBody []byte) (*http.Response, time.Duration, error) {
+func sendReplay(ctx context.Context, client *http.Client, method, u string, h http.Header, reqBody []byte) (*http.Response, time.Duration, error) {
 	var r io.Reader = http.NoBody
 	if len(reqBody) > 0 {
 		r = bytes.NewReader(reqBody)
 	}
-	req, err := http.NewRequest(method, u, r)
+	req, err := http.NewRequestWithContext(ctx, method, u, r)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -285,6 +295,7 @@ func sendReplay(client *http.Client, method, u string, h http.Header, reqBody []
 	req.Header.Del("Content-Length")
 	// The target's own host applies, not the one recorded.
 	req.Header.Del("Host")
+	noDefaultUserAgent(req.Header)
 
 	start := time.Now()
 	resp, err := client.Do(req)

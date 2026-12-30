@@ -282,7 +282,7 @@ func TestRecordReplay_BinaryBodiesRoundTrip(t *testing.T) {
 	}
 
 	out := captureText(t)
-	if code := replayFile(recPath, "", 0, true); code != 0 {
+	if code := replayFile(recPath, "", 0, 0, true); code != 0 {
 		t.Fatalf("replay exit = %d, want 0; output:\n%s", code, out.String())
 	}
 	if len(received) != 2 || !bytes.Equal(received[1], payload) {
@@ -296,7 +296,7 @@ func TestReplay_RejectsOtherRecordVersions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.ndjson")
 	os.WriteFile(path, []byte(`{"v":2,"session":"s","seq":1,"method":"GET","url":"http://x/"}`+"\n"), 0o600) //nolint:errcheck
 	captureText(t)
-	if code := replayFile(path, "", 0, false); code != 1 {
+	if code := replayFile(path, "", 0, 0, false); code != 1 {
 		t.Errorf("exit = %d, want 1", code)
 	}
 }
@@ -317,7 +317,7 @@ func TestReplay_SkipsWebSocketsFailuresAndRedacted(t *testing.T) {
 		json.NewEncoder(&b).Encode(l) //nolint:errcheck
 	}
 	os.WriteFile(path, b.Bytes(), 0o600) //nolint:errcheck
-	if code := replayFile(path, "", 0, true); code != 0 {
+	if code := replayFile(path, "", 0, 0, true); code != 0 {
 		t.Fatalf("exit = %d; output:\n%s", code, out.String())
 	}
 	if n := strings.Count(out.String(), "SKIP"); n != 4 {

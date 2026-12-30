@@ -31,10 +31,10 @@ import (
 // When the exchange is being logged (reqID > 0), the handshake response is
 // reported like any other, and each message is decoded and reported as it
 // passes. Observation never alters or delays the bytes being spliced.
-func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, clientW *bufio.Writer, clientR io.Reader, reqID int, f *requestFacts) {
+func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, clientW *bufio.Writer, clientR io.Reader, reqID int, f *requestFacts, tr *upstreamTrace, onHead func(http.Header)) {
 	fail := func(err error) {
 		if reqID > 0 {
-			logFailure(reqID, f, err)
+			logFailureTraced(reqID, f, err, tr)
 		}
 		writeConnError(clientW, http.StatusBadGateway, err.Error())
 		clientW.Flush() //nolint:errcheck
@@ -43,12 +43,20 @@ func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, cl
 		fail(err)
 		return
 	}
+	tr.wroteRequest()
 
 	upReader := bufio.NewReader(upConn)
+	if _, err := upReader.Peek(1); err == nil {
+		tr.gotFirstByte()
+	}
 	resp, err := http.ReadResponse(upReader, req)
 	if err != nil {
 		fail(err)
 		return
+	}
+
+	if onHead != nil {
+		onHead(resp.Header)
 	}
 
 	// A server that rejects the upgrade (401, 403, 426, 200, …) replies with a
@@ -65,7 +73,7 @@ func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, cl
 		rawBody.Close()     //nolint:errcheck
 		clientW.Flush()     //nolint:errcheck
 		if reqID > 0 {
-			observeHandshake(reqID, resp, sample.view())
+			observeHandshake(reqID, resp, sample.view(), tr)
 		}
 		return
 	}
@@ -74,7 +82,7 @@ func spliceWebSocket(upConn net.Conn, req *http.Request, clientConn net.Conn, cl
 
 	var obs *wsObserver
 	if reqID > 0 {
-		obs = observeHandshake(reqID, resp, bodyView{})
+		obs = observeHandshake(reqID, resp, bodyView{}, tr)
 	}
 
 	if err := resp.Write(clientW); err != nil {
@@ -133,7 +141,7 @@ const maxWSRecorded = 1000
 
 // observeHandshake reports the upgrade response and, for a 101, returns an
 // observer for the messages that follow.
-func observeHandshake(reqID int, resp *http.Response, respBody bodyView) *wsObserver {
+func observeHandshake(reqID int, resp *http.Response, respBody bodyView, tr *upstreamTrace) *wsObserver {
 	f := &responseFacts{
 		status:     resp.StatusCode,
 		statusText: resp.Status,
@@ -141,7 +149,9 @@ func observeHandshake(reqID int, resp *http.Response, respBody bodyView) *wsObse
 		headers:    resp.Header.Clone(),
 		duration:   requestDuration(reqID),
 		upgraded:   resp.StatusCode == http.StatusSwitchingProtocols,
+		trace:      tr,
 	}
+	f.headDur = f.duration
 	s := currentSink()
 	s.responseHead(reqID, f)
 	s.responseBody(reqID, f, respBody)

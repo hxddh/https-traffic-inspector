@@ -372,7 +372,8 @@ func TestCaptureLimit_KeepsOnlyWhatOutputsUse(t *testing.T) {
 		{bin, 200, false, 0},
 		{js, 200, false, 0},
 		{js, 500, false, captureMaxBody},
-		{js, 0, true, 0},
+		{js, 0, true, rpcCaptureMax}, // for the name of a JSON-RPC call
+		{txt, 0, true, 0},
 	} {
 		if got := captureLimitFor(tc.h, tc.status, tc.req); got != tc.want {
 			t.Errorf("summary: %v status %d request %v = %d, want %d", tc.h, tc.status, tc.req, got, tc.want)

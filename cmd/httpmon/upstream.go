@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -10,8 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,6 +24,38 @@ var (
 	// to httpmon: an insecure gRPC server accepts nothing else.
 	h2cClient *http.Client
 )
+
+// upstreamCert is the client certificate shown to upstreams that ask for one
+// (--client-cert, --client-key); nil for none.
+var upstreamCert *tls.Certificate
+
+func upstreamTLSConfig(insecure bool) *tls.Config {
+	cfg := &tls.Config{InsecureSkipVerify: insecure} //nolint:gosec // opt-in via --insecure-upstream
+	if upstreamCert != nil {
+		cfg.Certificates = []tls.Certificate{*upstreamCert}
+	}
+	return cfg
+}
+
+// loadClientCert reads --client-cert and --client-key. The key may be in the
+// certificate's file.
+func loadClientCert(certFile, keyFile string) error {
+	if certFile == "" {
+		if keyFile != "" {
+			return errors.New("--client-key needs --client-cert")
+		}
+		return nil
+	}
+	if keyFile == "" {
+		keyFile = certFile
+	}
+	c, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return fmt.Errorf("--client-cert: %w", err)
+	}
+	upstreamCert = &c
+	return nil
+}
 
 // newUpstreamClient builds the shared client used for all upstream requests.
 // When insecure is true, upstream certificates are not verified.
@@ -36,7 +71,7 @@ func newUpstreamClient(insecure bool) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
 			Proxy:           func(r *http.Request) (*url.URL, error) { return upstreamProxyFor(r.URL) },
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure}, //nolint:gosec // opt-in via --insecure-upstream
+			TLSClientConfig: upstreamTLSConfig(insecure),
 			// A custom TLS config otherwise turns HTTP/2 off. Without it gRPC
 			// cannot work, and every HTTP/2 client is silently downgraded.
 			ForceAttemptHTTP2: true,
@@ -52,6 +87,83 @@ func newUpstreamClient(insecure bool) *http.Client {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+}
+
+// sniClients holds a client per CONNECT target and TLS server name, for
+// tunnels whose client asks for a name other than the host it connected to.
+// They cannot share upstreamClient: it pools connections by address alone.
+var (
+	sniClients   = map[[2]string]*http.Client{}
+	sniClientsMu sync.Mutex
+)
+
+const maxSNIClients = 64
+
+func sniClient(target, name string) *http.Client {
+	key := [2]string{target, strings.ToLower(name)}
+	sniClientsMu.Lock()
+	defer sniClientsMu.Unlock()
+	if c, ok := sniClients[key]; ok {
+		return c
+	}
+	if len(sniClients) >= maxSNIClients {
+		for k, c := range sniClients {
+			c.CloseIdleConnections()
+			delete(sniClients, k)
+			break
+		}
+	}
+	c := newUpstreamClient(insecureUpstream)
+	c.Transport.(*http.Transport).TLSClientConfig.ServerName = name
+	sniClients[key] = c
+	return c
+}
+
+// noDefaultUserAgent stops net/http from naming itself to the upstream when
+// the client sent no User-Agent: a nil entry means "send none".
+func noDefaultUserAgent(h http.Header) {
+	if _, ok := h["User-Agent"]; !ok {
+		h["User-Agent"] = nil
+	}
+}
+
+// noDefaultResponseHeaders stops net/http from adding headers the upstream
+// did not send.
+func noDefaultResponseHeaders(h http.Header) {
+	for _, k := range []string{"Date", "Content-Type"} {
+		if _, ok := h[k]; !ok {
+			h[k] = nil
+		}
+	}
+}
+
+// relay1xx passes the upstream's interim responses, such as 103 Early Hints,
+// on to the client. The returned function ends that: the transport may still
+// be reading when the request is abandoned, and w must not be used by then.
+func relay1xx(w http.ResponseWriter, req *http.Request, tr *upstreamTrace) (stop func()) {
+	if !req.ProtoAtLeast(1, 1) {
+		return func() {} // HTTP/1.0 has no interim responses
+	}
+	var mu sync.Mutex
+	stopped := false
+	tr.setOn1xx(func(code int, h http.Header) {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped || code == http.StatusContinue || code == http.StatusSwitchingProtocols {
+			return
+		}
+		out := w.Header()
+		for k, v := range h {
+			out[k] = v
+		}
+		w.WriteHeader(code)
+		clear(out) // they belong to the interim response only
+	})
+	return func() {
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
 	}
 }
 
@@ -88,45 +200,52 @@ const upstreamDialTimeout = 30 * time.Second
 // tunnelling through the upstream proxy when one applies. The splice needs a
 // raw connection, which the shared http.Transport cannot hand out, but it must
 // follow the same route and verification policy as every other request.
-func dialUpstreamTLS(hostport, serverName string) (net.Conn, error) {
-	cfg := &tls.Config{
-		InsecureSkipVerify: insecureUpstream, //nolint:gosec // opt-in via --insecure-upstream
-		ServerName:         serverName,
-	}
+func dialUpstreamTLS(ctx context.Context, hostport, serverName string) (net.Conn, error) {
+	cfg := upstreamTLSConfig(insecureUpstream)
+	cfg.ServerName = serverName
 	d := &net.Dialer{Timeout: upstreamDialTimeout}
 
 	p, err := upstreamProxyFor(&url.URL{Scheme: "https", Host: hostport})
 	if err != nil {
 		return nil, err
 	}
+	var raw net.Conn
 	if p == nil {
-		return tls.DialWithDialer(d, "tcp", hostport, cfg)
+		raw, err = d.DialContext(ctx, "tcp", hostport)
+	} else {
+		raw, err = dialProxyTunnel(ctx, d, p, hostport)
 	}
-
-	raw, err := dialProxyTunnel(d, p, hostport)
 	if err != nil {
 		return nil, err
 	}
 	tc := tls.Client(raw, cfg)
-	raw.SetDeadline(time.Now().Add(upstreamDialTimeout)) //nolint:errcheck
-	if err := tc.Handshake(); err != nil {
+	hsCtx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
+	defer cancel()
+	trace := httptrace.ContextClientTrace(ctx)
+	if trace != nil && trace.TLSHandshakeStart != nil {
+		trace.TLSHandshakeStart()
+	}
+	err = tc.HandshakeContext(hsCtx)
+	if trace != nil && trace.TLSHandshakeDone != nil {
+		trace.TLSHandshakeDone(tc.ConnectionState(), err)
+	}
+	if err != nil {
 		raw.Close() //nolint:errcheck
 		return nil, err
 	}
-	raw.SetDeadline(time.Time{}) //nolint:errcheck
 	return tc, nil
 }
 
 // dialProxyTunnel connects to proxy p and asks it, with CONNECT, for a tunnel
 // to target.
-func dialProxyTunnel(d *net.Dialer, p *url.URL, target string) (net.Conn, error) {
+func dialProxyTunnel(ctx context.Context, d *net.Dialer, p *url.URL, target string) (net.Conn, error) {
 	var (
 		conn net.Conn
 		err  error
 	)
 	switch p.Scheme {
 	case "http", "":
-		conn, err = d.Dial("tcp", hostPortDefault(p, "80"))
+		conn, err = d.DialContext(ctx, "tcp", hostPortDefault(p, "80"))
 	case "https":
 		conn, err = tls.DialWithDialer(d, "tcp", hostPortDefault(p, "443"), &tls.Config{ServerName: p.Hostname()})
 	default:

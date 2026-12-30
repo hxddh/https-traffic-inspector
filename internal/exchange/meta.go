@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hxddh/https-traffic-inspector/v5/internal/body"
 )
 
 // SemanticMeta holds non-sensitive protocol and diagnostic metadata derived
@@ -22,6 +24,12 @@ type SemanticMeta struct {
 	// ServerTiming is the server's own account of where its time went, from
 	// the Server-Timing response header.
 	ServerTiming []ServerTiming `json:"server_timing,omitempty"`
+	// RPCMethod is the JSON-RPC method called: "tools/call search".
+	RPCMethod string `json:"rpc_method,omitempty"`
+	// Trace holds the ids that find the request in the server's logs.
+	Trace       *TraceMeta   `json:"trace,omitempty"`
+	CachePolicy *CachePolicy `json:"cache_policy,omitempty"`
+	Cookies     []CookieMeta `json:"cookies,omitempty"`
 }
 
 // ServerTiming is one metric of a Server-Timing header.
@@ -62,20 +70,49 @@ type CORSMeta struct {
 }
 
 // ExtractMeta derives non-secret semantic metadata for an exchange.
-func ExtractMeta(method string, reqH, respH http.Header, status int, refTime time.Time, gqlOp string) *SemanticMeta {
+func ExtractMeta(method, rawURL string, reqH, respH http.Header, status int, refTime time.Time, reqBody *body.Rendered) *SemanticMeta {
 	var m SemanticMeta
 	m.Auth = inspectAuth(reqH, refTime)
 	if respH != nil {
 		m.RateLimit = inspectRateLimit(respH)
 		m.Cache = inspectCache(respH, status)
 		m.CORS = inspectCORS(method, reqH, respH)
-		m.ServerTiming = ParseServerTiming(respH.Values("Server-Timing"))
 	}
-	m.GraphQLOp = gqlOp
-	if m.Auth == nil && m.RateLimit == nil && m.Cache == "" && m.CORS == nil && m.GraphQLOp == "" && m.ServerTiming == nil {
+	if reqBody != nil {
+		m.GraphQLOp, m.RPCMethod = reqBody.GraphQLOp, reqBody.RPCMethod
+	}
+	m.addDerived(method, rawURL, reqH, respH, status)
+	if m.empty() {
 		return nil
 	}
 	return &m
+}
+
+// CompleteMeta fills in what the version that recorded e did not derive.
+// Authentication is left alone when the record is redacted: it cannot be read
+// from masked headers. e's headers and URL need not be masked.
+func CompleteMeta(e *Exchange, reqBody *body.Rendered) {
+	reqH := e.Request.Headers.HTTP()
+	var respH http.Header
+	if e.Response != nil {
+		respH = e.Response.Headers.HTTP()
+	}
+	if e.Meta == nil && !e.Redacted {
+		t, _ := parseTime(e.Time)
+		e.Meta = ExtractMeta(e.Method, e.URL, reqH, respH, e.Status, t, reqBody)
+		return
+	}
+	m := SemanticMeta{}
+	if e.Meta != nil {
+		m = *e.Meta
+	}
+	m.addDerived(e.Method, e.URL, reqH, respH, e.Status)
+	if m.RPCMethod == "" && reqBody != nil {
+		m.RPCMethod = reqBody.RPCMethod
+	}
+	if !m.empty() {
+		e.Meta = &m
+	}
 }
 
 func inspectAuth(h http.Header, refTime time.Time) *AuthMeta {

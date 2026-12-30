@@ -76,7 +76,7 @@ func TestReplay_UsesUpstreamProxy(t *testing.T) {
 		ID: 1, Method: "GET", URL: "http://upstream.invalid/thing",
 		Status: 200, StatusText: "200 OK", RespBody: "via-proxy",
 	})
-	if code := replayFile(path, "", 0, true); code != 0 {
+	if code := replayFile(path, "", 0, 0, true); code != 0 {
 		t.Errorf("code = %d, want 0: replay should have gone through the upstream proxy", code)
 	}
 	if got := cp.plain.Load(); got != 1 {
@@ -102,7 +102,7 @@ func TestReplay_UnreachableUpstreamProxyFails(t *testing.T) {
 		ID: 1, Method: "GET", URL: target.URL + "/thing",
 		Status: 200, StatusText: "200 OK", RespBody: "direct",
 	})
-	if code := replayFile(path, "", 0, true); code != 2 {
+	if code := replayFile(path, "", 0, 0, true); code != 2 {
 		t.Errorf("code = %d, want 2: replay reached the target directly despite --upstream-proxy", code)
 	}
 }

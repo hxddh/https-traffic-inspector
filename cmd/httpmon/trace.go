@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/http"
 	"net/http/httptrace"
+	"net/textproto"
 	"strings"
 	"sync"
 	"time"
@@ -49,7 +52,7 @@ type upstreamTrace struct {
 
 	dnsStart   time.Time
 	dnsDur     time.Duration
-	tcpStart   time.Time
+	tcpStart   time.Time // when the dialling in progress began
 	tcpDur     time.Duration
 	tlsStart   time.Time
 	tlsDur     time.Duration
@@ -65,6 +68,49 @@ type upstreamTrace struct {
 
 	dnsAddrs []string // what the host name resolved to
 	dialAddr string   // the address last dialled, kept for a failed dial
+	attempts []dialAttempt
+	idle     time.Duration // how long a reused connection had been idle
+
+	informational []interim
+	on1xx         func(code int, h http.Header)
+}
+
+// dialAttempt is one address tried. Attempts overlap: when IPv6 does not
+// answer at once, IPv4 is tried beside it ("happy eyeballs").
+type dialAttempt struct {
+	addr  string
+	start time.Time
+	dur   time.Duration
+	done  bool
+	err   error
+}
+
+// interim is a 1xx response received before the final one.
+type interim struct {
+	code   int
+	at     time.Time
+	header http.Header
+}
+
+const (
+	maxDialAttempts  = 8
+	maxInformational = 5
+)
+
+func (ut *upstreamTrace) setOn1xx(fn func(int, http.Header)) {
+	ut.mu.Lock()
+	ut.on1xx = fn
+	ut.mu.Unlock()
+}
+
+// connecting reports whether any dial is still in progress.
+func (ut *upstreamTrace) connecting() bool {
+	for _, a := range ut.attempts {
+		if !a.done {
+			return true
+		}
+	}
+	return false
 }
 
 func withUpstreamTrace(ctx context.Context) (context.Context, *upstreamTrace) {
@@ -92,17 +138,43 @@ func withUpstreamTrace(ctx context.Context) (context.Context, *upstreamTrace) {
 		},
 		ConnectStart: func(_, addr string) {
 			ut.mu.Lock()
-			ut.tcpStart = time.Now()
-			ut.dialAddr = addr
-			ut.mu.Unlock()
-		},
-		ConnectDone: func(_, _ string, _ error) {
-			ut.mu.Lock()
-			if !ut.tcpStart.IsZero() {
-				ut.tcpDur += time.Since(ut.tcpStart)
-				ut.tcpStart = time.Time{}
+			defer ut.mu.Unlock()
+			now := time.Now()
+			// Overlapping dials are one connect phase, from the first start.
+			if ut.tcpStart.IsZero() {
+				ut.tcpStart = now
 			}
+			ut.dialAddr = addr
+			if len(ut.attempts) < maxDialAttempts {
+				ut.attempts = append(ut.attempts, dialAttempt{addr: addr, start: now})
+			}
+		},
+		ConnectDone: func(_, addr string, err error) {
+			ut.mu.Lock()
+			defer ut.mu.Unlock()
+			for i := range ut.attempts {
+				if a := &ut.attempts[i]; a.addr == addr && !a.done {
+					a.dur, a.done, a.err = time.Since(a.start), true, err
+					break
+				}
+			}
+			if ut.tcpStart.IsZero() || (err != nil && ut.connecting()) {
+				return // already connected, or another address is still being tried
+			}
+			ut.tcpDur += time.Since(ut.tcpStart)
+			ut.tcpStart = time.Time{}
+		},
+		Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
+			ut.mu.Lock()
+			if len(ut.informational) < maxInformational {
+				ut.informational = append(ut.informational, interim{code: code, at: time.Now(), header: http.Header(h).Clone()})
+			}
+			fn := ut.on1xx
 			ut.mu.Unlock()
+			if fn != nil {
+				fn(code, http.Header(h))
+			}
+			return nil
 		},
 		TLSHandshakeStart: func() {
 			ut.mu.Lock()
@@ -135,6 +207,7 @@ func withUpstreamTrace(ctx context.Context) (context.Context, *upstreamTrace) {
 			ut.mu.Lock()
 			ut.hasConn = true
 			ut.reused = info.Reused
+			ut.idle = info.IdleTime
 			ut.connID = id
 			ut.remoteAddr = remote
 			ut.gotConnAt = time.Now()
@@ -159,6 +232,36 @@ func withUpstreamTrace(ctx context.Context) (context.Context, *upstreamTrace) {
 		},
 	}
 	return httptrace.WithClientTrace(ctx, ct), ut
+}
+
+// The three hooks below are for a WebSocket handshake, which does not go
+// through the http.Transport that would report them.
+
+func (ut *upstreamTrace) gotConn(c net.Conn, cs *tls.ConnectionState) {
+	if ut == nil {
+		return
+	}
+	id := lookupConnID(c.LocalAddr().String(), c.RemoteAddr().String())
+	ut.mu.Lock()
+	ut.hasConn, ut.connID, ut.remoteAddr = true, id, c.RemoteAddr().String()
+	ut.gotConnAt, ut.tlsState = time.Now(), cs
+	ut.mu.Unlock()
+}
+
+func (ut *upstreamTrace) wroteRequest() {
+	if ut != nil {
+		ut.mu.Lock()
+		ut.wroteReqAt = time.Now()
+		ut.mu.Unlock()
+	}
+}
+
+func (ut *upstreamTrace) gotFirstByte() {
+	if ut != nil {
+		ut.mu.Lock()
+		ut.firstByte = time.Now()
+		ut.mu.Unlock()
+	}
 }
 
 func (ut *upstreamTrace) finish(reqStart time.Time, headDur, totalDur time.Duration, respTLS *tls.ConnectionState) (*exchange.Timings, *exchange.ConnInfo) {
@@ -211,6 +314,22 @@ func (ut *upstreamTrace) finish(reqStart time.Time, headDur, totalDur time.Durat
 // fillConn adds what the trace learned about the connection: the resolved
 // addresses and, once TLS was negotiated, its parameters and certificates.
 func (ut *upstreamTrace) fillConn(ci *exchange.ConnInfo, cs *tls.ConnectionState, now time.Time) {
+	ci.IdleMs = millis(ut.idle)
+	// One address that worked says nothing remote_addr does not.
+	if len(ut.attempts) > 1 {
+		for _, a := range ut.attempts {
+			d := exchange.DialAttempt{Addr: a.addr, StartMs: millis(a.start.Sub(ut.attempts[0].start)), Ms: millis(a.dur)}
+			switch {
+			case !a.done:
+				d.Ms, d.Error = millis(time.Since(a.start)), "abandoned"
+			case a.err != nil && exchange.Classify(a.err) == exchange.KindCanceled, a.err != nil && strings.Contains(a.err.Error(), "operation was canceled"):
+				d.Error = "abandoned"
+			case a.err != nil:
+				d.Error = exchange.Classify(a.err)
+			}
+			ci.Attempts = append(ci.Attempts, d)
+		}
+	}
 	if len(ut.dnsAddrs) > 0 {
 		ci.DNSAddrs = append([]string(nil), ut.dnsAddrs...)
 	}
@@ -221,6 +340,20 @@ func (ut *upstreamTrace) fillConn(ci *exchange.ConnInfo, cs *tls.ConnectionState
 		ci.TLSResumed = cs.DidResume
 		fillCertInfo(ci, cs.PeerCertificates, now)
 	}
+}
+
+// interims lists the 1xx responses received, timed from start.
+func (ut *upstreamTrace) interims(start time.Time, headers func(http.Header) http.Header) []exchange.Interim {
+	if ut == nil {
+		return nil
+	}
+	ut.mu.Lock()
+	defer ut.mu.Unlock()
+	var out []exchange.Interim
+	for _, i := range ut.informational {
+		out = append(out, exchange.Interim{Status: i.code, AtMs: millis(i.at.Sub(start)), Headers: exchange.FromHTTP(headers(i.header))})
+	}
+	return out
 }
 
 // failed describes how far an upstream request got before it failed: the
