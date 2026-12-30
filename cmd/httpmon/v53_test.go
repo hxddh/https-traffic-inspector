@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -62,6 +63,12 @@ func readAll(resp *http.Response, err error) (string, error) {
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	return string(b), err
+}
+
+// jsonStr quotes s for JSON; a Windows path has backslashes.
+func jsonStr(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 // ---- A1: truncation ----
@@ -361,17 +368,17 @@ func TestReplayTimesOut(t *testing.T) {
 // --wait --after N hung for ever once the session started again, because the
 // new session's ids start at 1.
 func TestWaitAfterRestart(t *testing.T) {
-	api := apiServer(t)
-	dir := filepath.Join(t.TempDir(), "s")
-	captureText(t)
-	useStats(t, "")
-	t.Run("first", func(t *testing.T) {
-		useSession(t, dir, false)
-		for range 5 {
-			get(t, api.URL+"/items")
-		}
-		drainInflight(2 * time.Second)
-	})
+	dir := t.TempDir()
+	cur := filepath.Join(dir, store.Current)
+	line := func(id int, path string) string {
+		b, _ := json.Marshal(&exchange.Exchange{V: exchange.Version, ID: id, Method: "GET", URL: "http://h/" + path})
+		return string(b) + "\n"
+	}
+	old := ""
+	for id := range 5 {
+		old += line(id+1, "old")
+	}
+	os.WriteFile(cur, []byte(old), 0o600) //nolint:errcheck
 	st, err := store.Open(dir, false)
 	if err != nil {
 		t.Fatal(err)
@@ -387,15 +394,12 @@ func TestWaitAfterRestart(t *testing.T) {
 		})
 		found <- ok
 	}()
-	time.Sleep(100 * time.Millisecond)
-	t.Run("second", func(t *testing.T) {
-		useSession(t, dir, false)
-		get(t, api.URL+"/items")
-		drainInflight(2 * time.Second)
-		if !<-found {
-			t.Error("the new session's #1 was not matched")
-		}
-	})
+	time.Sleep(300 * time.Millisecond)
+	os.Remove(cur)                                   // fails on Windows, where the file is then cut short instead
+	os.WriteFile(cur, []byte(line(1, "new")), 0o600) //nolint:errcheck
+	if !<-found {
+		t.Error("the new session's #1 was not matched")
+	}
 }
 
 // ---- C ----
@@ -522,8 +526,10 @@ func TestCommandExitCodeFollowsTheShell(t *testing.T) {
 	if got, _ := commandExitCode(exec.Command("sh", "-c", "exit 7").Run()); got != 7 {
 		t.Errorf("exit 7: %d", got)
 	}
-	if got, _ := commandExitCode(exec.Command("sh", "-c", "kill -TERM $$").Run()); got != 143 {
-		t.Errorf("SIGTERM: %d, want 143", got)
+	if runtime.GOOS != "windows" { // which has no signals to be killed by
+		if got, _ := commandExitCode(exec.Command("sh", "-c", "kill -TERM $$").Run()); got != 143 {
+			t.Errorf("SIGTERM: %d, want 143", got)
+		}
 	}
 	if got, _ := commandExitCode(exec.Command("httpmon-no-such-command").Run()); got != 127 {
 		t.Errorf("not found: %d, want 127", got)
@@ -628,7 +634,7 @@ func TestQueryByTraceAndCut(t *testing.T) {
 		t.Errorf("--status cut: %q", out)
 	}
 	tools := mcpTools(false)
-	r := mcpCall(t, tools, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_exchanges","arguments":{"session":"`+dir+`","trace":"req-42"}}}`)
+	r := mcpCall(t, tools, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_exchanges","arguments":{"session":`+jsonStr(dir)+`,"trace":"req-42"}}}`)
 	if txt, _ := toolText(t, r[0]); !strings.Contains(txt, "/ok") || strings.Contains(txt, "/cut") {
 		t.Errorf("MCP trace: %q", txt)
 	}
@@ -835,7 +841,7 @@ func TestMCPReplayDoesNotBlock(t *testing.T) {
 	captureText(t)
 	start := time.Now()
 	res := mcpCall(t, mcpTools(true),
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"replay_exchange","arguments":{"session":"`+f+`","id":1,"timeout_sec":1}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"replay_exchange","arguments":{"session":`+jsonStr(f)+`,"id":1,"timeout_sec":1}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
 	if len(res) != 2 || res[0]["id"] != float64(2) {
 		t.Fatalf("ping was not answered first: %v", res)
