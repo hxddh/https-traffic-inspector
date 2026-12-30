@@ -4,6 +4,93 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.3.0] - Unreleased
+
+What a program does behind httpmon is now what it does without it, and each
+exchange says more: how its body arrived, what a language model did, which
+server-side trace it belongs to. Records only gain optional fields.
+
+### Changed
+
+- **A download the server breaks off now fails for the client too.** httpmon
+  ended such a response as if it were complete, so `curl` exited 0 on half a
+  file and retry logic never ran. The client's connection (or HTTP/2 stream)
+  is now broken off the way the server's was. Commands that "succeeded" on
+  truncated data will fail, as they would without httpmon.
+- **Exit codes follow the shell.** A command killed by signal N exits `128+N`
+  (it was `255`), one that is not found `127` and one that cannot be run `126`
+  (both were `1`).
+- **Headers are passed on as they are.** A request without a `User-Agent` no
+  longer reaches the server with Go's, and a response without `Date` or
+  `Content-Type` no longer gains them.
+- **A new error kind, `client_tls_handshake`**, for a client whose TLS
+  handshake failed for a reason other than httpmon's certificate. These were
+  reported as `client_tls_untrusted`.
+
+### Added
+
+- **How a body arrived** (`body.flow`): its rate and its longest pause, after
+  how many bytes, and which side was waited for. A download that stalled for a
+  second or more says so in its summary line.
+- **Language model details**: tool call arguments (`tool_inputs`), reasoning
+  text, cached and reasoning tokens, `tokens_per_sec`; for complete responses
+  (`body.llm`) as well as streams; OpenAI Chat and Responses, Anthropic,
+  Gemini and Ollama formats.
+- **Trace ids** (`meta.trace`) from `traceparent`, B3, X-Ray and request-id
+  headers, and `query --trace ID` (MCP: `trace`) to find a request by one.
+- **Endpoints in `--diagnose`**: requests grouped by endpoint or RPC
+  operation with p50/p95, failures, bytes and identical repeats; the most
+  requests in progress at once; tokens per model.
+- **JSON-RPC methods** in summary lines and `meta.rpc_method`, with the tool
+  name for MCP calls: `POST host/mcp (tools/call search) → 200`.
+- **Cache and cookie explanations**: `meta.cache_policy` says whether a
+  response may be cached and why, `meta.cookies` why a browser would reject
+  one. HAR exports fill in `cookies`.
+- **More of the connection**: every address dialled (`conn.attempts`), how
+  long a reused connection was idle (`conn.idle_ms`), the client connection a
+  request came from (`client`), and timings and TLS state for WebSocket
+  handshakes.
+- **1xx responses** such as `103 Early Hints` are passed on and recorded
+  (`informational`).
+- **Compressed gRPC messages are decoded**, and `decoded_size` gives a
+  compressed body's real size.
+- **`cut`** for `--fail-on` and `--status`: a body that broke off on an error.
+- **`--map` and `--header` rules apply to WebSocket handshakes.**
+- **`--client-cert` and `--client-key`** for servers that require mutual TLS.
+- **`replay --timeout`** (default 2m) and `timeout_sec` for MCP's
+  `replay_exchange`.
+- The proxy's own address answers with a page that offers the CA certificate.
+
+### Fixed
+
+- **Security: credentials in two fields.** A `--header` rule that sets a
+  credential, and the URL in a failed request's error message, were recorded
+  and shown unmasked, `--redact` or not.
+- **Security: two vulnerable decoders.** `klauspost/compress` 1.20.2
+  (GO-2026-6865) and `andybalholm/brotli` 1.2.7 (GO-2026-6888); both could be
+  reached by a server's compressed response.
+- A request to the proxy's own address was forwarded to itself until
+  connections ran out.
+- One Ctrl-C at a terminal reached the command twice, which many programs take
+  as "quit without cleaning up". (A `SIGINT` sent to httpmon alone while it is
+  in the foreground is no longer passed on; `SIGTERM` is.)
+- An HTTP/1.1 upload was cut off when the server answered before reading all
+  of it.
+- A client that connects to an IP address and names the host in its TLS
+  handshake failed certificate checks. A client that leaves right after the
+  handshake is now recorded.
+- `query --wait` and MCP `wait_for_exchange` never matched once the session
+  they waited on started again.
+- MCP `replay_exchange` stopped the whole server while an upstream did not
+  answer.
+- `--map` sent cleartext HTTP/2 (gRPC) requests over HTTP/1.1.
+- The time lost when IPv6 does not answer and IPv4 is used counted as the
+  server's (`wait_ms`) rather than as connecting (`tcp_ms`).
+- Identical requests that failed in parallel were called retries.
+- A non-HTTP tunnel still open when the command exited left no record.
+- A standing proxy's redirect and retry tables grew without bound.
+- The container image could not write to a named volume.
+
 ## [5.2.0] - 2026-12-15
 
 Sees further into every exchange — above all the ones that go wrong. No new

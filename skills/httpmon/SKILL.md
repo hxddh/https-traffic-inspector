@@ -26,7 +26,7 @@ httpmon --session run1 --fail-on 5xx,error,app_error <command> [args...]
   ```
 - Exit code: the command's own non-zero code is passed through; otherwise **3**
   means an exchange matched `--fail-on` (`app_error` catches HTTP-200 errors in
-  SSE streams, GraphQL, JSON-RPC and gRPC).
+  SSE streams, GraphQL, JSON-RPC and gRPC; `cut` catches bodies that broke off).
 - `--session NAME` keeps every exchange (raw bytes, phase timings, TLS state,
   stream events and causal links included) for `query`.
 
@@ -35,6 +35,7 @@ httpmon --session run1 --fail-on 5xx,error,app_error <command> [args...]
 ```bash
 httpmon query run1 --diagnose                 # one-shot failure, soft-error & causal report
 httpmon query run1 --status 5xx,error,app_error
+httpmon query run1 --trace 4bf92f35…          # by trace, span or request id
 httpmon query run1 --grep 'order_id.*42'      # search URLs, headers, streams, parts, bodies
 httpmon query run1 --id 10                    # full X-ray: timings, TLS/conn, JWT/CORS, body
 httpmon query run1 --id 10 --body response    # decoded body, untruncated
