@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -103,7 +104,7 @@ Options:
 	stop := make(chan os.Signal, 1)
 	if running {
 		path, end := st.Tail()
-		go followFrom(st.Dir, path, end, stop, nil, func(e *exchange.Exchange) bool { //nolint:errcheck
+		go followFrom(st.Dir, path, end, stop, nil, nil, func(e *exchange.Exchange) bool { //nolint:errcheck
 			tuiSend(tuiReqMsg{tuiEntryFrom(e)})
 			return true
 		})
@@ -252,13 +253,17 @@ func (m *tuiModel) replaySelected() {
 	}()
 }
 
+const uiReplayTimeout = 2 * time.Minute
+
 // replayOnce sends one request and describes the outcome.
 func replayOnce(id int, method, target string, headers http.Header, reqBody []byte) string {
 	c := newUpstreamClient(insecureUpstream)
 	if body.IsGRPC(headers.Get("Content-Type")) && strings.HasPrefix(target, "http://") {
 		c = h2cClient
 	}
-	resp, dur, err := sendReplay(c, method, target, headers, reqBody)
+	ctx, cancel := context.WithTimeout(context.Background(), uiReplayTimeout)
+	defer cancel()
+	resp, dur, err := sendReplay(ctx, c, method, target, headers, reqBody)
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {

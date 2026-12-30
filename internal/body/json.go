@@ -98,6 +98,11 @@ func ParseJSON(data []byte) (any, error) {
 	dec.UseNumber()
 	v, err := parseValue(dec, 0)
 	if err != nil {
+		// Since Go 1.27 the decoder has a depth limit of its own, which can
+		// be reached first.
+		if strings.Contains(err.Error(), "max depth") {
+			err = ErrJSONTooDeep
+		}
 		return nil, err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {

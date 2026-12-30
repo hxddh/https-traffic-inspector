@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -64,29 +65,32 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 			Proto:   r.facts.proto,
 			Headers: exchange.FromHTTP(headers(r.facts.headers)),
 		},
+		Client:   r.facts.client,
 		Redacted: forRecord && redactCaptures,
 		Rule:     ruleLabel(id),
 	}
 	e.Request.Body, _ = renderBody(r.facts.headers, r.body, forRecord)
+	setFlow(e.Request.Body, r.body, false)
 	e.Request.Cut = bodyCut(r.body, false)
-	gqlOp := ""
-	if e.Request.Body != nil {
-		gqlOp = e.Request.Body.GraphQLOp
-	}
 	if rs.err != nil {
 		e.Error = rs.err
 		e.Conn = rs.failConn
 		e.Timings = rs.failTimings
-		e.Meta = exchange.ExtractMeta(r.facts.method, r.facts.headers, nil, 0, r.facts.startTime, gqlOp)
+		e.Meta = exchange.ExtractMeta(r.facts.method, r.facts.rawURL, r.facts.headers, nil, 0, r.facts.startTime, e.Request.Body)
 		return e
 	}
 
 	f := rs.facts
 	e.Status = f.status
 	e.StatusText = statusText(f.statusText)
-	if !f.upgraded {
+	switch {
+	case !f.upgraded:
 		e.Timings, e.Conn = f.trace.finish(r.facts.startTime, f.duration, f.totalDuration(), f.tlsState)
+	case f.trace != nil:
+		// The handshake's phases; duration_ms covers the whole connection.
+		e.Timings, e.Conn = f.trace.finish(r.facts.startTime, f.headDur, f.headDur, f.tlsState)
 	}
+	e.Informational = f.trace.interims(r.facts.startTime, headers)
 	resp := &exchange.Message{
 		Proto:   f.proto,
 		Headers: exchange.FromHTTP(headers(f.headers)),
@@ -97,6 +101,7 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 	var hint string
 	resp.Body, hint = renderBody(f.headers, rs.body, forRecord)
 	resp.Cut = bodyCut(rs.body, true)
+	setFlow(resp.Body, rs.body, true)
 	if resp.Body != nil && resp.Body.Stream != nil && !rs.body.FirstByteAt.IsZero() && !r.facts.startTime.IsZero() {
 		ttft := millis(rs.body.FirstByteAt.Sub(r.facts.startTime))
 		if ttft >= 0 {
@@ -108,7 +113,7 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 	} else if f.status >= 200 && f.status < 300 && resp.Body != nil && resp.Body.SoftErrorKind != "" {
 		e.AppError = &exchange.Error{Kind: resp.Body.SoftErrorKind, Message: resp.Body.SoftErrorHint}
 	}
-	e.Meta = exchange.ExtractMeta(r.facts.method, r.facts.headers, f.headers, f.status, r.facts.startTime, gqlOp)
+	e.Meta = exchange.ExtractMeta(r.facts.method, r.facts.rawURL, r.facts.headers, f.headers, f.status, r.facts.startTime, e.Request.Body)
 	e.Response = resp
 
 	if body.IsGRPC(f.headers.Get("Content-Type")) {
@@ -130,6 +135,39 @@ func buildExchange(id int, r capturedRequest, rs capturedResponse, forRecord boo
 		}
 	}
 	return e
+}
+
+// flowMin is how long a body's transfer, or a pause in it, must last to be
+// described.
+const flowMin = 100 * time.Millisecond
+
+// setFlow adds how a body arrived to its rendering r.
+func setFlow(r *body.Rendered, v bodyView, response bool) {
+	fl := v.Flow
+	if r == nil || (fl.elapsed < flowMin && fl.gap < flowMin) {
+		return
+	}
+	f := &body.Flow{}
+	if s := fl.elapsed.Seconds(); s > 0 {
+		f.BytesPerSec = math.Round(float64(v.Size) / s)
+	}
+	if fl.gap >= flowMin {
+		f.MaxGapMs, f.GapAt = millis(fl.gap), fl.gapAt
+		f.GapBy = "client"
+		if response != fl.byReader {
+			f.GapBy = "upstream"
+		}
+		if r.Stream != nil && r.Stream.Format == "sse" && r.ContentEncoding == "" && fl.gapAt <= int64(len(v.Raw)) {
+			seen := bytes.ReplaceAll(v.Raw[:fl.gapAt], []byte("\r\n"), []byte("\n"))
+			f.GapEvent = bytes.Count(seen, []byte("\n\n"))
+		}
+	}
+	r.Flow = f
+	if st := r.Stream; st != nil && !v.FirstByteAt.IsZero() {
+		if d := fl.lastByte.Sub(v.FirstByteAt); d >= flowMin && st.Usage["output_tokens"] > 0 {
+			st.TokensPerSec = math.Round(float64(st.Usage["output_tokens"])/d.Seconds()*10) / 10
+		}
+	}
 }
 
 // statusText strips the code from "404 Not Found".
@@ -297,6 +335,9 @@ func bodyCut(v bodyView, response bool) *exchange.BodyCut {
 		upstream, client = client, upstream
 	}
 	switch {
+	case errors.Is(end.err, http.ErrBodyReadAfterClose):
+		// The reader closed it, and was still reading when it did.
+		c.By = client
 	case end.err == nil:
 		c.By = client
 	case errors.Is(end.err, context.Canceled):

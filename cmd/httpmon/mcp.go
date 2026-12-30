@@ -303,14 +303,15 @@ func mcpTools(allowMutations bool) []mcpTool {
 		{
 			Name: "query_exchanges",
 			Description: "List a session's exchanges, one line each (\"#3 GET host/path → 500 hint (12ms, 105 B)\"), " +
-				"with a digest and causal insights. Filters combine.",
+				"with a digest. Filters combine. For findings across exchanges use diagnose_session.",
 			InputSchema: schema(map[string]any{
 				"session": sessionProp,
-				"status":  strProp("statuses: classes (5xx), codes (404), error, app_error, comma-separated"),
+				"status":  strProp("statuses: classes (5xx), codes (404), error, app_error, cut, comma-separated"),
 				"method":  strProp("HTTP method"),
 				"url":     strProp("text the URL contains (case-insensitive)"),
 				"grep":    strProp("regular expression searched in URL, headers and decoded bodies"),
 				"rule":    boolProp("only exchanges touched by a mock, fault, map or header rule"),
+				"trace":   strProp("a trace, span or request id"),
 				"limit":   intProp("most lines to return (default 200; the last ones)"),
 			}, "session"),
 			Annotations: ro,
@@ -364,11 +365,12 @@ func mcpTools(allowMutations bool) []mcpTool {
 				"after the call count; after_id also accepts earlier ones above that id. Non-blocking for other MCP calls; honours notifications/cancelled.",
 			InputSchema: schema(map[string]any{
 				"session":     sessionProp,
-				"status":      strProp("statuses: classes (5xx), codes (404), error, app_error, comma-separated"),
+				"status":      strProp("statuses: classes (5xx), codes (404), error, app_error, cut, comma-separated"),
 				"method":      strProp("HTTP method"),
 				"url":         strProp("text the URL contains (case-insensitive)"),
 				"grep":        strProp("regular expression searched in URL, headers and decoded bodies"),
 				"rule":        boolProp("only exchanges touched by a rule"),
+				"trace":       strProp("a trace, span or request id"),
 				"after_id":    intProp("also accept exchanges already recorded with an id above this"),
 				"timeout_sec": intProp("how long to wait, at most 60 (default 30)"),
 			}, "session"),
@@ -416,12 +418,14 @@ func mcpTools(allowMutations bool) []mcpTool {
 				Description: "Send a recorded request again, byte for byte, and compare the new response with the recorded one. " +
 					"target replaces the scheme and host (e.g. http://localhost:3000). This sends real traffic.",
 				InputSchema: schema(map[string]any{
-					"session": sessionProp,
-					"id":      intProp("exchange id"),
-					"target":  strProp("scheme and host to send it to instead"),
+					"session":     sessionProp,
+					"id":          intProp("exchange id"),
+					"target":      strProp("scheme and host to send it to instead"),
+					"timeout_sec": intProp("how long to wait for the whole response, at most 300 (default 30)"),
 				}, "session", "id"),
 				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
-				call:        mcpReplay,
+				blocking:    true,
+				callCtx:     mcpReplay,
 			},
 			mcpTool{
 				Name:        "clear_rules",
@@ -460,7 +464,7 @@ func mcpListSessions(map[string]any) (string, error) {
 
 func parseMCPFilter(a map[string]any) (queryFilter, error) {
 	var q queryFilter
-	q.method, q.url, q.rule = argString(a, "method"), argString(a, "url"), argBool(a, "rule")
+	q.method, q.url, q.rule, q.trace = argString(a, "method"), argString(a, "url"), argBool(a, "rule"), argString(a, "trace")
 	if s := argString(a, "status"); s != "" {
 		f, err := exchange.ParseFailOn(s)
 		if err != nil {
@@ -495,7 +499,7 @@ func mcpQuery(a map[string]any) (string, error) {
 		d.Add(e)
 		lines = append(lines, textsafe.Line(line))
 	}
-	err = eachMatching(st, &q, q.grep == nil && !showSecrets, add, func(e *exchange.Exchange) bool {
+	err = eachMatching(st, &q, !q.needsRecord() && !showSecrets, add, func(e *exchange.Exchange) bool {
 		if q.match(e) {
 			prepareForDisplayWith(e, 4000, showSecrets)
 			add(e.SummaryLine(), e)
@@ -529,6 +533,7 @@ func mcpDiagnose(a map[string]any) (string, error) {
 	defer st.Close()
 	var list []*exchange.Exchange
 	if err := st.Each(func(e *exchange.Exchange) bool {
+		e.Identify()
 		prepareForDisplayWith(e, 2000, showSecrets)
 		list = append(list, e)
 		return true
@@ -753,12 +758,20 @@ func mcpCurl(a map[string]any) (string, error) {
 	return textsafe.Terminal(curlForExchange(e)), nil
 }
 
-func mcpReplay(a map[string]any) (string, error) {
+func mcpReplay(ctx context.Context, a map[string]any) (string, error) {
 	e, err := findExchange(a)
 	if err != nil {
 		return "", err
 	}
-	res := replayExchangeQuiet(newUpstreamClient(insecureUpstream), e, argString(a, "target"))
+	timeout := time.Duration(min(max(argInt(a, "timeout_sec", 30), 1), 300)) * time.Second
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := newUpstreamClient(insecureUpstream)
+	defer client.CloseIdleConnections()
+	res := replayExchangeOpt(ctx, client, e, argString(a, "target"), false)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "", fmt.Errorf("no complete response within %s", timeout)
+	}
 	b, _ := json.MarshalIndent(res, "", "  ")
 	return textsafe.Terminal(string(b)), nil
 }

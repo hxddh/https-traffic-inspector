@@ -29,11 +29,13 @@ const (
 	KindInjected = "injected"
 	// KindClientTLS is a CONNECT tunnel where the client rejected httpmon's TLS certificate.
 	KindClientTLS = "client_tls_untrusted"
-	KindOther     = "other"
+	// KindClientTLSOther is any other failed TLS handshake with the client.
+	KindClientTLSOther = "client_tls_handshake"
+	KindOther          = "other"
 )
 
 // Kinds lists every error kind.
-var Kinds = []string{KindDNS, KindRefused, KindTimeout, KindTLSVerify, KindTLSHandshake, KindReset, KindProxy, KindCanceled, KindInjected, KindClientTLS, KindOther}
+var Kinds = []string{KindDNS, KindRefused, KindTimeout, KindTLSVerify, KindTLSHandshake, KindReset, KindProxy, KindCanceled, KindInjected, KindClientTLS, KindClientTLSOther, KindOther}
 
 // Classify returns the kind of an upstream failure.
 func Classify(err error) string {

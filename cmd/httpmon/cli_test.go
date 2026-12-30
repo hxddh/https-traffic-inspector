@@ -355,10 +355,10 @@ func TestReplay_FailOnDiffStatusMismatch(t *testing.T) {
 		Status: 200, StatusText: "200 OK", RespBody: "ok",
 	})
 
-	if code := replayFile(path, "", 0, false); code != 0 {
+	if code := replayFile(path, "", 0, 0, false); code != 0 {
 		t.Errorf("without --replay-fail-on-diff: code = %d, want 0", code)
 	}
-	if code := replayFile(path, "", 0, true); code != 2 {
+	if code := replayFile(path, "", 0, 0, true); code != 2 {
 		t.Errorf("with --replay-fail-on-diff: code = %d, want 2", code)
 	}
 }
@@ -374,7 +374,7 @@ func TestReplay_FailOnDiffCleanRun(t *testing.T) {
 		Status: 200, StatusText: "200 OK", RespBody: "ok",
 	})
 
-	if code := replayFile(path, "", 0, true); code != 0 {
+	if code := replayFile(path, "", 0, 0, true); code != 0 {
 		t.Errorf("code = %d, want 0 when nothing differs", code)
 	}
 }
@@ -401,7 +401,7 @@ func TestReplay_CompressedResponseComparesDecoded(t *testing.T) {
 		RespBody: payload, // as stored by --record: already decoded
 	})
 
-	if code := replayFile(path, "", 0, true); code != 0 {
+	if code := replayFile(path, "", 0, 0, true); code != 0 {
 		t.Errorf("code = %d, want 0: a matching compressed body must not count as a diff", code)
 	}
 }
@@ -438,7 +438,7 @@ func TestReplay_ParseErrorOutranksDiff(t *testing.T) {
 	f.WriteString("{not json}\n") //nolint:errcheck
 	f.Close()
 
-	if code := replayFile(f.Name(), "", 0, true); code != 1 {
+	if code := replayFile(f.Name(), "", 0, 0, true); code != 1 {
 		t.Errorf("code = %d, want 1 for a malformed recording", code)
 	}
 }
@@ -461,7 +461,7 @@ func TestReplay_JSONOutput(t *testing.T) {
 	jsonEnc = json.NewEncoder(&out)
 	defer func() { jsonMode, jsonEnc = savedMode, savedEnc }()
 
-	replayFile(path, "", 0, false)
+	replayFile(path, "", 0, 0, false)
 
 	var res replayResult
 	line := strings.TrimSpace(out.String())
@@ -564,6 +564,7 @@ func startTestProxy(t *testing.T) string {
 			}
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
+		ConnContext:       withClientConn,
 	}
 	go srv.Serve(ln) //nolint:errcheck
 	t.Cleanup(func() {
@@ -718,12 +719,12 @@ func TestReplay_HonoursInsecureUpstream(t *testing.T) {
 	defer func() { insecureUpstream = saved }()
 
 	insecureUpstream = false
-	if code := replayFile(path, "", 0, true); code != 2 {
+	if code := replayFile(path, "", 0, 0, true); code != 2 {
 		t.Errorf("code = %d, want 2: an unverifiable host must count as a difference", code)
 	}
 
 	insecureUpstream = true
-	if code := replayFile(path, "", 0, true); code != 0 {
+	if code := replayFile(path, "", 0, 0, true); code != 0 {
 		t.Errorf("code = %d, want 0 with --insecure-upstream", code)
 	}
 }

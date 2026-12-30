@@ -27,6 +27,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hxddh/https-traffic-inspector/v5/internal/textsafe"
 )
 
 // Kinds of rule.
@@ -48,6 +50,7 @@ const (
 type Rule struct {
 	Kind     string
 	Source   string // as written
+	masked   string // Source with credentials masked
 	method   string // "" matches any
 	match    *regexp.Regexp
 	hasQuery bool // pattern includes ?query
@@ -86,7 +89,31 @@ type headerCond struct {
 var condRE = regexp.MustCompile(`\[header\s+([^\]:]+?)\s*(?::\s*([^\]]*))?\]`)
 
 // Label is how an exchange touched by the rule is marked in output.
-func (r *Rule) Label() string { return r.Kind + ": " + r.Source }
+// Credentials in it are masked: the label is stored and shown with every
+// exchange the rule touches.
+func (r *Rule) Label() string { return r.Kind + ": " + r.masked }
+
+// maskRule is a rule's text with the credentials in it masked: a sensitive
+// header it sets or requires, and sensitive query parameters in its pattern.
+func maskRule(kind, lhs, rhs string) string {
+	lhs = condRE.ReplaceAllStringFunc(lhs, func(c string) string {
+		m := condRE.FindStringSubmatch(c)
+		if m[2] == "" || !textsafe.IsSensitiveHeader(strings.TrimSpace(m[1])) {
+			return c
+		}
+		return "[header " + m[1] + ": " + textsafe.MaskHeaderValue(m[1], m[2]) + "]"
+	})
+	lhs = textsafe.MaskURL(lhs)
+	if kind == KindHeader {
+		if head, val, ok := strings.Cut(rhs, ":"); ok {
+			if f := strings.Fields(head); len(f) > 0 {
+				name := f[len(f)-1]
+				rhs = head + ": " + textsafe.MaskHeaders(http.Header{name: {strings.TrimSpace(val)}})[name][0]
+			}
+		}
+	}
+	return lhs + " => " + rhs
+}
 
 // Parse parses one rule of the given kind.
 func Parse(kind, text string) (*Rule, error) {
@@ -102,7 +129,7 @@ func ParseInDir(kind, text, rootDir string) (*Rule, error) {
 		return nil, fmt.Errorf("%s rule %q: want \"PATTERN => ACTION\"", kind, text)
 	}
 	lhs, rhs = strings.TrimSpace(lhs), strings.TrimSpace(rhs)
-	r := &Rule{Kind: kind, Source: text, Prob: 1}
+	r := &Rule{Kind: kind, Source: text, masked: maskRule(kind, lhs, rhs), Prob: 1}
 	switch kind {
 	case KindMap:
 		return r, r.parseMap(lhs, rhs)

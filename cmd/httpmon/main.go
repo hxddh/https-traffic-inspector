@@ -153,11 +153,9 @@ func runWithTUI(cmd *exec.Cmd) int {
 	go func() {
 		code := 0
 		if err := cmd.Run(); err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				code = exitErr.ExitCode()
-			} else {
+			var started bool
+			if code, started = commandExitCode(err); !started {
 				noticef("%v", err)
-				code = 1
 			}
 		}
 		tuiSend(tuiDoneMsg{code})

@@ -1,4 +1,4 @@
-name: Nightly fuzz
+name: Nightly
 
 on:
   schedule:
@@ -6,6 +6,18 @@ on:
   workflow_dispatch:
 
 jobs:
+  # A vulnerability can be published on a day nothing is pushed.
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   fuzz:
     runs-on: ubuntu-latest
     strategy:

@@ -11,6 +11,7 @@ import (
 
 	"github.com/hxddh/https-traffic-inspector/v5/internal/body"
 	"github.com/hxddh/https-traffic-inspector/v5/internal/exchange"
+	"github.com/hxddh/https-traffic-inspector/v5/internal/textsafe"
 )
 
 // ---- exchange events ----
@@ -113,6 +114,7 @@ type requestFacts struct {
 	rawQuery  string
 	headers   http.Header
 	startTime time.Time
+	client    *exchange.ClientInfo
 }
 
 // responseFacts carries the response details needed once its body has been
@@ -133,6 +135,7 @@ type responseFacts struct {
 	// ended, the time to its last byte.
 	start    time.Time
 	total    time.Duration
+	headDur  time.Duration // for a WebSocket, the time to the 101 response
 	trace    *upstreamTrace
 	tlsState *tls.ConnectionState
 }
@@ -160,6 +163,7 @@ type bodyView struct {
 	Size         int64     // bytes seen on the wire
 	FirstByteAt  time.Time // when the first body chunk arrived
 	End          bodyEnd   // why the body stopped short, if it did
+	Flow         bodyFlow
 }
 
 // logRequestFacts reports a request and returns its ID, with the facts a
@@ -183,6 +187,9 @@ func logRequestFacts(req *http.Request) (int, *requestFacts) {
 		rawQuery:  req.URL.RawQuery,
 		headers:   req.Header.Clone(),
 		startTime: startTime,
+	}
+	if c := clientConnOf(req); c != nil && c.id > 0 {
+		f.client = &exchange.ClientInfo{ConnID: c.id, Addr: c.addr, TLSName: upstreamName(c, req.URL)}
 	}
 	trackUnfinished(reqID, f.method, f.rawURL, startTime)
 	currentSink().requestHead(reqID, f)
@@ -287,7 +294,7 @@ func logFailure(reqID int, f *requestFacts, err error) {
 // the certificate chain that failed verification).
 func logFailureTraced(reqID int, f *requestFacts, err error, tr *upstreamTrace) {
 	dur := requestDuration(reqID)
-	info := exchange.Describe(err, f.rawURL)
+	info := exchange.Describe(err, textsafe.MaskURL(f.rawURL))
 	phase, timings, conn := tr.failed(f.startTime)
 	info.Phase = phase
 	if certs := failedCertConn(err, f.startTime); certs != nil {

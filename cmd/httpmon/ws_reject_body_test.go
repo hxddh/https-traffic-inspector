@@ -45,7 +45,7 @@ func TestSpliceWebSocket_RejectBodyReachesClient(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		spliceWebSocket(proxyUpConn, req, proxyClientConn, bw, br, 0, nil)
+		spliceWebSocket(proxyUpConn, req, proxyClientConn, bw, br, 0, nil, nil, nil)
 	}()
 
 	cbuf := bufio.NewReader(clientConn)

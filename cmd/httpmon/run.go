@@ -58,6 +58,8 @@ type captureOptions struct {
 	headerRules   listFlag
 	mockFrom      string
 	maxSession    string
+	clientCert    string
+	clientKey     string
 	cfg           config.Config
 }
 
@@ -73,7 +75,7 @@ func (o *captureOptions) register(fs *flag.FlagSet, cfg config.Config, proxyMode
 	fs.StringVar(&o.listen, "listen", "127.0.0.1", "address the proxy listens on; anything other than loopback exposes it to the network")
 	fs.StringVar(&o.filter, "filter", "", "only log requests whose URL or host contains this string (case-insensitive)")
 	fs.StringVar(&o.format, "format", config.String(cfg.Format, os.Getenv("HTTPMON_FORMAT")), "output format: text | summary | json (default: text on a terminal, summary otherwise)")
-	fs.StringVar(&o.failOn, "fail-on", config.String(cfg.FailOn, os.Getenv("HTTPMON_FAIL_ON")), "exit 3 if any exchange matches: status classes (5xx), codes (404), error, app_error or incomplete, comma-separated")
+	fs.StringVar(&o.failOn, "fail-on", config.String(cfg.FailOn, os.Getenv("HTTPMON_FAIL_ON")), "exit 3 if any exchange matches: status classes (5xx), codes (404), error, app_error, cut or incomplete, comma-separated")
 	fs.DurationVar(&o.certTTL, "cert-ttl", time.Hour, "how long to cache per-host TLS certificates; 0 disables caching")
 	fs.StringVar(&o.session, "session", defSession, "save exchanges to this named session (read them with: httpmon query NAME)")
 	fs.StringVar(&o.sessionDir, "session-dir", "", "save exchanges to a session in this directory")
@@ -85,6 +87,8 @@ func (o *captureOptions) register(fs *flag.FlagSet, cfg config.Config, proxyMode
 	fs.StringVar(&o.maxSession, "max-session-size", defMax, "keep the session under this size (e.g. 500MB, 2GB), dropping its oldest exchanges; 0 keeps everything")
 	fs.BoolVar(&o.insecure, "insecure-upstream", config.Bool(cfg.InsecureUpstream, false), "skip TLS certificate verification for upstream servers")
 	fs.StringVar(&o.upstream, "upstream-proxy", cfg.UpstreamProxy, "proxy for httpmon's own upstream requests (default: HTTP(S)_PROXY from the environment)")
+	fs.StringVar(&o.clientCert, "client-cert", "", "PEM certificate to present to upstream servers that ask for one (mutual TLS)")
+	fs.StringVar(&o.clientKey, "client-key", "", "PEM private key for --client-cert (default: in the same file)")
 	fs.IntVar(&o.maxBody, "max-body", config.Int(cfg.MaxBody, 1000), "approximate max bytes of each body shown in output")
 	fs.IntVar(&o.maxCapture, "max-capture", config.Int(cfg.MaxCapture, 1<<20), "max bytes of each body kept in a session and for decoding")
 	fs.BoolVar(&o.showSecrets, "show-secrets", config.Bool(cfg.ShowSecrets, false), "show credentials (Authorization, cookies, API keys, signed URLs) in output instead of masking them")
@@ -111,6 +115,9 @@ func (o *captureOptions) apply(name string) error {
 		return err
 	}
 	showSecrets, redactCaptures = o.showSecrets, o.redact
+	if err := loadClientCert(o.clientCert, o.clientKey); err != nil {
+		return err
+	}
 	if err := applyUpstream(o.insecure, o.upstream); err != nil {
 		return err
 	}
@@ -281,6 +288,7 @@ func startProxy(listen, port string) (*proxyRuntime, error) {
 		return nil, fmt.Errorf("failed to bind proxy on %s: %w", addr, err)
 	}
 	proxyPort = strconv.Itoa(rt.ln.Addr().(*net.TCPAddr).Port)
+	proxyListenIP = rt.ln.Addr().(*net.TCPAddr).IP
 	if !isLoopbackHost(listen) {
 		fmt.Fprintf(os.Stderr,
 			"httpmon: WARNING: proxy listening on %s is reachable from the network; anyone who can reach it can use it, including to reach services bound to this machine's loopback\n",
@@ -298,6 +306,7 @@ func startProxy(listen, port string) (*proxyRuntime, error) {
 				handleHTTP(w, r)
 			}
 		}),
+		ConnContext: withClientConn,
 		// Bounds how long a connection may sit mid-header. Request bodies and
 		// hijacked CONNECT tunnels are unaffected, so long-lived streams and
 		// WebSocket splices still work.
@@ -473,24 +482,45 @@ func cmdWrap(args []string) int {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		sig := <-sigCh
-		if cmd.Process != nil {
-			cmd.Process.Signal(sig) //nolint:errcheck
+		for sig := range sigCh {
+			// A Ctrl-C at the terminal has reached the command already; sent
+			// again it would count as a second one, which many programs take
+			// as "quit now, skip the cleanup".
+			if sig == syscall.SIGINT && inForeground() {
+				continue
+			}
+			if cmd.Process != nil {
+				cmd.Process.Signal(sig) //nolint:errcheck
+			}
 		}
 	}()
 
 	exitCode := 0
 	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
+		var started bool
+		if exitCode, started = commandExitCode(err); !started {
 			fmt.Fprintf(os.Stderr, "httpmon: %v\n", err)
-			exitCode = 1
 		}
 	}
 	drainInflight(exitDrainTimeout)
 	return finishRun(exitCode)
+}
+
+// commandExitCode is the exit code a shell would report for a command that
+// failed: its own, 128+N when signal N killed it, 127 when it was not found
+// and 126 when it could not be run. started is false for the last two.
+func commandExitCode(err error) (code int, started bool) {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal()), true
+		}
+		return exitErr.ExitCode(), true
+	}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return 127, false
+	}
+	return 126, false
 }
 
 // ---- proxy ----

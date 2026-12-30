@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -38,6 +39,12 @@ type queryFilter struct {
 	errors bool
 	grep   *regexp.Regexp
 	rule   bool
+	trace  string // a trace, span or request id
+}
+
+// needsRecord reports whether matching takes more than the index holds.
+func (q *queryFilter) needsRecord() bool {
+	return q.grep != nil || q.trace != "" || q.status.MatchCut() || q.status.MatchIncomplete()
 }
 
 func (q *queryFilter) match(e *exchange.Exchange) bool {
@@ -56,10 +63,19 @@ func (q *queryFilter) match(e *exchange.Exchange) bool {
 		return false
 	case q.rule && e.Rule == "":
 		return false
+	case q.trace != "" && !traceOf(e).Is(q.trace):
+		return false
 	case q.grep != nil && !grepExchange(e, q.grep):
 		return false
 	}
 	return true
+}
+
+func traceOf(e *exchange.Exchange) *exchange.TraceMeta {
+	if e.Response == nil {
+		return exchange.ExtractTrace(e.Request.Headers.HTTP(), nil)
+	}
+	return exchange.ExtractTrace(e.Request.Headers.HTTP(), e.Response.Headers.HTTP())
 }
 
 // grepExchange searches an exchange's URL, headers and decoded bodies.
@@ -132,11 +148,12 @@ func cmdQuery(args []string) int {
 	out.register(fs)
 	var q queryFilter
 	fs.IntVar(&q.id, "id", 0, "only the exchange with this id")
-	status := fs.String("status", "", "only exchanges matching these statuses: classes (5xx), codes (404), error or app_error, comma-separated")
+	status := fs.String("status", "", "only exchanges matching these statuses: classes (5xx), codes (404), error, app_error or cut, comma-separated")
 	fs.StringVar(&q.method, "method", "", "only this method")
 	fs.StringVar(&q.url, "url", "", "only URLs containing this text (case-insensitive)")
 	fs.BoolVar(&q.errors, "error", false, "only exchanges that got no response")
 	fs.BoolVar(&q.rule, "rule", false, "only exchanges a --mock, --fault, --map or --header rule touched")
+	fs.StringVar(&q.trace, "trace", "", "only exchanges with this trace, span or request id")
 	grep := fs.String("grep", "", "only exchanges whose URL, headers or decoded bodies match this regular expression ((?i) for any case)")
 	live := fs.Bool("live", false, "also list the session's exchanges still in flight")
 	diagnose := fs.Bool("diagnose", false, "summarise failures, HTTP-200 soft errors, latency bottlenecks and causal anomalies")
@@ -249,6 +266,7 @@ Options:
 		}
 		matched++
 		if *diagnose {
+			e.Identify()
 			prepareForDisplay(e)
 			diagList = append(diagList, e)
 			return true
@@ -312,7 +330,7 @@ Options:
 				return 1 // interrupted
 			}
 		default:
-			err = eachMatching(st, &q, *format == "summary" && !*diagnose && q.grep == nil && !showSecrets && *bodyFlag == "",
+			err = eachMatching(st, &q, *format == "summary" && !*diagnose && !q.needsRecord() && !showSecrets && *bodyFlag == "",
 				func(line string, light *exchange.Exchange) {
 					matched++
 					digest.Add(light)
@@ -320,7 +338,7 @@ Options:
 				}, handle)
 			if err == nil && *follow {
 				path, end := st.Tail()
-				_, err = followFrom(st.Dir, path, end, stop, nil, handle)
+				_, err = followFrom(st.Dir, path, end, stop, nil, nil, handle)
 			}
 		}
 	}
@@ -489,23 +507,8 @@ func prepareForDisplay(e *exchange.Exchange) {
 }
 
 func prepareForDisplayWith(e *exchange.Exchange, budget int, unmasked bool) {
-	rawReqH := e.Request.Headers.HTTP()
-	var rawRespH map[string][]string
-	if e.Response != nil {
-		rawRespH = e.Response.Headers
-	}
 	e.Request.Body, _ = rerenderWith(e.Request.Headers, e.Request.Body, budget)
-	gqlOp := ""
-	if e.Request.Body != nil {
-		gqlOp = e.Request.Body.GraphQLOp
-	}
-	if e.Meta == nil && !e.Redacted {
-		t, _ := time.Parse(time.RFC3339Nano, e.Time)
-		e.Meta = exchange.ExtractMeta(e.Method, rawReqH, exchange.Headers(rawRespH).HTTP(), e.Status, t, gqlOp)
-	} else if e.Meta != nil && e.Meta.ServerTiming == nil && rawRespH != nil {
-		// Recorded before Server-Timing was parsed: read it from the headers.
-		e.Meta.ServerTiming = exchange.ParseServerTiming(exchange.Headers(rawRespH).HTTP().Values("Server-Timing"))
-	}
+	exchange.CompleteMeta(e, e.Request.Body)
 	maskHdr := func(h exchange.Headers) exchange.Headers {
 		if unmasked {
 			return h
@@ -542,7 +545,9 @@ func prepareForDisplayWith(e *exchange.Exchange, budget int, unmasked bool) {
 				e.Response.Body.SoftErrorKind, e.Response.Body.SoftErrorHint = savedStream.Format, savedStream.Error
 			}
 		case savedStream != nil && e.Response.Body != nil && e.Response.Body.Stream != nil && e.Response.Body.Stream.TTFTMs == 0:
+			// Timings cannot be decoded again from the bytes.
 			e.Response.Body.Stream.TTFTMs = savedStream.TTFTMs
+			e.Response.Body.Stream.TokensPerSec = savedStream.TokensPerSec
 		}
 		if e.Status >= 400 {
 			e.Hint = hint
@@ -578,6 +583,9 @@ func rerenderWith(h exchange.Headers, b *body.Rendered, budget int) (*body.Rende
 		return b, ""
 	}
 	r, hint := body.Render(h.HTTP(), raw, b.Raw.Truncated, b.Size, budget)
+	if r != nil {
+		r.Flow = b.Flow
+	}
 	return r, hint
 }
 
@@ -637,12 +645,19 @@ func renderExchangeText(e *exchange.Exchange) string {
 	if xray := formatExchangeXRay(e); xray != "" {
 		b.WriteString(xray)
 	}
+	for _, i := range e.Informational {
+		fmt.Fprintf(&b, "Interim response: %d %s after %.1fms\n", i.Status, http.StatusText(i.Status), i.AtMs)
+		writeHeaderBlock(&b, i.Headers)
+	}
 	if e.Kind != "tunnel" && e.Kind != "connect" || len(e.Request.Headers) > 0 {
 		b.WriteString("\nRequest headers:\n")
 		writeHeaderBlock(&b, e.Request.Headers)
 	}
 	writeRenderedBody(&b, "Request body", e.Request.Body)
 	switch {
+	case e.Tunnel != nil && e.Tunnel.Unused:
+		b.WriteString("\nThe client closed the connection after its TLS handshake without sending a request.\n" +
+			"It may have connected ahead of need, or rejected httpmon's certificate once it had it.\n")
 	case e.Kind == "tunnel" && e.Tunnel != nil:
 		fmt.Fprintf(&b, "\n%s\n", paint(colYellow, fmt.Sprintf("Tunnel relayed: %d B↑  %d B↓", e.Tunnel.BytesUp, e.Tunnel.BytesDown)))
 	case e.Error != nil:
@@ -750,6 +765,16 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 			// A failed exchange keeps only what the server presented.
 			fmt.Fprintf(&b, "Certificate presented: %s\n", certDesc)
 		}
+		if c.IdleMs > 0 {
+			fmt.Fprintf(&b, "  Idle before reuse: %.1fms\n", c.IdleMs)
+		}
+		for _, a := range c.Attempts {
+			outcome := "connected"
+			if a.Error != "" {
+				outcome = textsafe.Line(a.Error)
+			}
+			fmt.Fprintf(&b, "  Dial %s: %s after %.1fms (started at +%.1fms)\n", textsafe.Line(a.Addr), outcome, a.Ms, a.StartMs)
+		}
 		if len(c.DNSAddrs) > 0 {
 			addrs := make([]string, len(c.DNSAddrs))
 			for i, a := range c.DNSAddrs {
@@ -793,6 +818,20 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 			fmt.Fprintf(&b, "  Chain: %s → %s (not sent)\n", textsafe.Line(c.CertSubject), textsafe.Line(c.CertIssuer))
 		}
 	}
+	if c := e.Client; c != nil {
+		line := fmt.Sprintf("Client: connection #%d", c.ConnID)
+		if c.Addr != "" {
+			line += " from " + textsafe.Line(c.Addr)
+		}
+		if c.TLSName != "" {
+			line += ", asked for " + textsafe.Line(c.TLSName)
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteString(flowLine("Request", e.Request.Body))
+	if e.Response != nil {
+		b.WriteString(flowLine("Response", e.Response.Body))
+	}
 	for _, cut := range []struct {
 		what string
 		c    *exchange.BodyCut
@@ -823,6 +862,18 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 		}
 	}
 	if m := e.Meta; m != nil {
+		if t := m.Trace; t != nil {
+			var parts []string
+			for _, p := range [][2]string{{"trace", t.TraceID}, {"span", t.SpanID}, {"request", t.RequestID}} {
+				if p[1] != "" {
+					parts = append(parts, p[0]+"="+textsafe.Line(p[1]))
+				}
+			}
+			fmt.Fprintf(&b, "Trace: %s\n", strings.Join(parts, " "))
+		}
+		if m.RPCMethod != "" {
+			fmt.Fprintf(&b, "JSON-RPC: %s\n", textsafe.Line(m.RPCMethod))
+		}
 		if m.GraphQLOp != "" {
 			fmt.Fprintf(&b, "GraphQL: %s\n", textsafe.Line(m.GraphQLOp))
 		}
@@ -883,6 +934,14 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 		if m.Cache != "" {
 			fmt.Fprintf(&b, "Cache: %s\n", textsafe.Line(m.Cache))
 		}
+		if p := m.CachePolicy; p != nil {
+			fmt.Fprintf(&b, "Cache policy: %s\n", textsafe.Line(p.Verdict))
+		}
+		for _, c := range m.Cookies {
+			if c.Problem != "" {
+				fmt.Fprintf(&b, "Cookie %s [PROBLEM: %s]\n", textsafe.Line(c.Name), textsafe.Line(c.Problem))
+			}
+		}
 		if c := m.CORS; c != nil {
 			line := "origin=" + textsafe.Line(c.Origin)
 			if c.AllowOrigin != "" {
@@ -895,6 +954,23 @@ func formatExchangeXRay(e *exchange.Exchange) string {
 		}
 	}
 	return b.String()
+}
+
+// flowLine describes a transfer slow enough to be described.
+func flowLine(what string, b *body.Rendered) string {
+	if b == nil || b.Flow == nil {
+		return ""
+	}
+	f := b.Flow
+	line := fmt.Sprintf("%s body: %s/s", what, humanBytes(int64(f.BytesPerSec)))
+	if f.MaxGapMs > 0 {
+		line += fmt.Sprintf(", longest pause %.1fms after %s", f.MaxGapMs, humanBytes(f.GapAt))
+		if f.GapEvent > 0 {
+			line += fmt.Sprintf(" (event %d)", f.GapEvent)
+		}
+		line += ", waiting for the " + f.GapBy
+	}
+	return line + "\n"
 }
 
 func writeRenderedBody(b *strings.Builder, title string, r *body.Rendered) {
@@ -920,6 +996,12 @@ func writeRenderedBody(b *strings.Builder, title string, r *body.Rendered) {
 	}
 	if r.Truncated && r.Stream == nil {
 		s += truncationMarker
+	}
+	if r.LLM != nil {
+		s = body.FormatLLMText(r.LLM) + "\n" + s
+	}
+	if r.DecodedSize > 0 {
+		title += fmt.Sprintf(" (%s, %d B → %d B)", textsafe.Line(r.ContentEncoding), r.Size, r.DecodedSize)
 	}
 	fmt.Fprintf(b, "\n%s:\n%s\n", title, quoteBody(s))
 }
@@ -953,7 +1035,10 @@ func openStoreOnly(arg string, want func(int) bool) (*store.Store, error) {
 // full, until it returns false.
 func eachMatching(st *store.Store, q *queryFilter, summaryOnly bool, line func(string, *exchange.Exchange), full func(*exchange.Exchange) bool) error {
 	indexed := *q
-	indexed.grep = nil // needs the record
+	indexed.grep, indexed.trace = nil, ""
+	if q.status.MatchCut() || q.status.MatchIncomplete() {
+		indexed.status = nil
+	}
 	for _, en := range st.Entries {
 		light := en.Light()
 		if !indexed.match(light) {
@@ -992,15 +1077,17 @@ func waitFor(st *store.Store, q *queryFilter, timeout time.Duration, stop <-chan
 	if path == "" {
 		return true, nil
 	}
-	return followFrom(st.Dir, path, end, stop, time.After(timeout), fn)
+	return followFrom(st.Dir, path, end, stop, time.After(timeout), func() {
+		q.after = 0 // ids start over with the session
+	}, fn)
 }
 
 // followFrom reads exchanges appended to path from offset on, until fn
 // returns false, stop fires or deadline passes (reported as true). A
 // session's current segment is replaced when the session is rotated or
-// started again; either way it moves on to the new file, and says so when
-// the session started again.
-func followFrom(dir, path string, offset int64, stop <-chan os.Signal, deadline <-chan time.Time, fn func(*exchange.Exchange) bool) (bool, error) {
+// started again; either way it moves on to the new file, and says so (and
+// calls restarted, if set) when the session started again.
+func followFrom(dir, path string, offset int64, stop <-chan os.Signal, deadline <-chan time.Time, restarted func(), fn func(*exchange.Exchange) bool) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -1026,6 +1113,9 @@ func followFrom(dir, path string, offset int64, stop <-chan os.Signal, deadline 
 				if serr == nil && ferr == nil && (!os.SameFile(cur, old) || cur.Size() < pos) {
 					if os.SameFile(cur, old) || !store.IsSegmentOf(dir, old) {
 						fmt.Fprintln(os.Stderr, "── session started again")
+						if restarted != nil {
+							restarted()
+						}
 					} else {
 						// Rotated, perhaps more than once since the last
 						// look: read the segments written in between.

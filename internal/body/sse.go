@@ -19,18 +19,24 @@ type StreamEvent struct {
 // stream, preserving both the beginning and the end (where errors, finish
 // reasons and token usage appear) and assembling common LLM token deltas.
 type StreamInfo struct {
-	Format     string           `json:"format"` // "sse" or "ndjson"
-	Events     int              `json:"events"`
-	TTFTMs     float64          `json:"ttft_ms,omitempty"`
-	Model      string           `json:"model,omitempty"`
-	Assembled  string           `json:"assembled,omitempty"`
-	ToolCalls  []string         `json:"tool_calls,omitempty"`
-	StopReason string           `json:"stop_reason,omitempty"`
-	Usage      map[string]int64 `json:"usage,omitempty"`
-	Error      string           `json:"error,omitempty"`
-	Head       []StreamEvent    `json:"head,omitempty"`
-	Tail       []StreamEvent    `json:"tail,omitempty"`
-	Omitted    int              `json:"omitted,omitempty"`
+	Format    string  `json:"format"` // "sse" or "ndjson"
+	Events    int     `json:"events"`
+	TTFTMs    float64 `json:"ttft_ms,omitempty"`
+	Model     string  `json:"model,omitempty"`
+	Assembled string  `json:"assembled,omitempty"`
+	// Reasoning is the model's thinking, where the API returns it.
+	Reasoning string   `json:"reasoning,omitempty"`
+	ToolCalls []string `json:"tool_calls,omitempty"` // distinct names
+	// ToolInputs lists every call with its arguments.
+	ToolInputs []ToolCall `json:"tool_inputs,omitempty"`
+	// TokensPerSec is the output rate, from the first event to the last.
+	TokensPerSec float64          `json:"tokens_per_sec,omitempty"`
+	StopReason   string           `json:"stop_reason,omitempty"`
+	Usage        map[string]int64 `json:"usage,omitempty"`
+	Error        string           `json:"error,omitempty"`
+	Head         []StreamEvent    `json:"head,omitempty"`
+	Tail         []StreamEvent    `json:"tail,omitempty"`
+	Omitted      int              `json:"omitted,omitempty"`
 }
 
 // IsSSE reports whether ct is Server-Sent Events.
@@ -133,29 +139,13 @@ func buildStreamInfo(format string, events []StreamEvent, budget int) *StreamInf
 	if len(events) == 0 {
 		return info
 	}
-	var assembled strings.Builder
-	seenTools := map[string]bool{}
-	addTool := func(name string) {
-		if name != "" && !seenTools[name] {
-			seenTools[name] = true
-			info.ToolCalls = append(info.ToolCalls, name)
-		}
-	}
-	addUsage := func(k string, n int64) {
-		if n <= 0 {
-			return
-		}
-		if info.Usage == nil {
-			info.Usage = map[string]int64{}
-		}
-		info.Usage[k] = n
-	}
+	var llm llmCollector
 
 	var errEvents []StreamEvent
 	for _, ev := range events {
 		isErr := strings.EqualFold(ev.Event, "error")
 		if obj, ok := ev.Data.(Object); ok {
-			extractLLMFields(obj, info, &assembled, addTool, addUsage)
+			llm.feed(obj)
 			if typ := objStr(obj, "type"); typ == "error" {
 				isErr = true
 			}
@@ -192,13 +182,10 @@ func buildStreamInfo(format string, events []StreamEvent, budget int) *StreamInf
 		}
 	}
 
-	if assembled.Len() > 0 {
-		s := assembled.String()
-		if budget > 0 && len(s) > budget {
-			s = clipUTF8(s, budget) + fmt.Sprintf("…(+%d bytes)", assembled.Len()-len(s))
-		}
-		info.Assembled = s
-	}
+	info.Model, info.StopReason, info.Usage = llm.model, llm.stop, llm.usage
+	info.Assembled = clipNoted(llm.text.String(), budget)
+	info.Reasoning = clipNoted(llm.reasoning.String(), budget)
+	info.ToolCalls, info.ToolInputs = llm.names, llm.inputs(budget)
 
 	// Head + Tail + Error-frame windowing: never drop the tail or error frames.
 	perBudget := eventBudget(budget)
@@ -233,120 +220,6 @@ func buildStreamInfo(format string, events []StreamEvent, budget int) *StreamInf
 	}
 	info.Omitted = len(events) - headMax - tailMax
 	return info
-}
-
-// extractLLMFields extracts model, text deltas, tool calls, finish reason and
-// usage across OpenAI (Chat & Responses), Anthropic Messages, and Gemini SSE payloads.
-func extractLLMFields(obj Object, info *StreamInfo, assembled *strings.Builder, addTool func(string), addUsage func(string, int64)) {
-	if info.Model == "" {
-		if m := objStr(obj, "model"); m != "" {
-			info.Model = m
-		} else if m := objStr(obj, "modelVersion"); m != "" {
-			info.Model = m
-		}
-	}
-	// Anthropic message_start: {"message": {"model": ..., "usage": ...}}
-	if msg, ok := objObj(obj, "message"); ok {
-		if info.Model == "" {
-			info.Model = objStr(msg, "model")
-		}
-		if u, ok := objObj(msg, "usage"); ok {
-			extractUsageObj(u, addUsage)
-		}
-	}
-	// Anthropic content_block_start: {"content_block": {"type": "tool_use", "name": ...}}
-	if cb, ok := objObj(obj, "content_block"); ok && objStr(cb, "type") == "tool_use" {
-		addTool(objStr(cb, "name"))
-	}
-	// Anthropic content_block_delta / message_delta & OpenAI Responses delta
-	if typ := objStr(obj, "type"); typ == "response.output_text.delta" {
-		assembled.WriteString(objStr(obj, "delta"))
-	}
-	if item, ok := objObj(obj, "item"); ok && objStr(item, "type") == "function_call" {
-		addTool(objStr(item, "name"))
-	}
-	if delta, ok := objObj(obj, "delta"); ok {
-		if t := objStr(delta, "text"); t != "" {
-			assembled.WriteString(t)
-		}
-		if sr := objStr(delta, "stop_reason"); sr != "" {
-			info.StopReason = sr
-		}
-	}
-	// OpenAI Chat Completions: choices[0].delta.{content, tool_calls}, finish_reason
-	if choices, ok := objArr(obj, "choices"); ok && len(choices) > 0 {
-		if c0, ok := choices[0].(Object); ok {
-			if sr := objStr(c0, "finish_reason"); sr != "" {
-				info.StopReason = sr
-			}
-			if d, ok := objObj(c0, "delta"); ok {
-				assembled.WriteString(objStr(d, "content"))
-				if tcs, ok := objArr(d, "tool_calls"); ok {
-					for _, tc := range tcs {
-						if tco, ok := tc.(Object); ok {
-							if fn, ok := objObj(tco, "function"); ok {
-								addTool(objStr(fn, "name"))
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	// Google Gemini: candidates[0].content.parts[].{text, functionCall}, finishReason
-	if cands, ok := objArr(obj, "candidates"); ok && len(cands) > 0 {
-		if c0, ok := cands[0].(Object); ok {
-			if sr := objStr(c0, "finishReason"); sr != "" {
-				info.StopReason = sr
-			}
-			if content, ok := objObj(c0, "content"); ok {
-				if parts, ok := objArr(content, "parts"); ok {
-					for _, p := range parts {
-						if po, ok := p.(Object); ok {
-							assembled.WriteString(objStr(po, "text"))
-							if fc, ok := objObj(po, "functionCall"); ok {
-								addTool(objStr(fc, "name"))
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	// Usage objects (OpenAI, Anthropic, Responses, Gemini)
-	if u, ok := objObj(obj, "usage"); ok {
-		extractUsageObj(u, addUsage)
-	}
-	if resp, ok := objObj(obj, "response"); ok {
-		if info.Model == "" {
-			info.Model = objStr(resp, "model")
-		}
-		if u, ok := objObj(resp, "usage"); ok {
-			extractUsageObj(u, addUsage)
-		}
-	}
-	if um, ok := objObj(obj, "usageMetadata"); ok {
-		extractUsageObj(um, addUsage)
-	}
-}
-
-func extractUsageObj(u Object, addUsage func(string, int64)) {
-	for _, pair := range [][2]string{
-		{"input_tokens", "input_tokens"},
-		{"prompt_tokens", "input_tokens"},
-		{"promptTokenCount", "input_tokens"},
-		{"output_tokens", "output_tokens"},
-		{"completion_tokens", "output_tokens"},
-		{"candidatesTokenCount", "output_tokens"},
-		{"total_tokens", "total_tokens"},
-		{"totalTokenCount", "total_tokens"},
-	} {
-		if v, ok := u.Get(pair[0]); ok {
-			if n, ok := jsonInt(v); ok {
-				addUsage(pair[1], n)
-			}
-		}
-	}
 }
 
 func objStr(o Object, k string) string {
@@ -413,26 +286,17 @@ func FormatStreamText(s *StreamInfo) string {
 	if s.TTFTMs > 0 {
 		fmt.Fprintf(&b, ", ttft %.0fms", s.TTFTMs)
 	}
-	if s.Model != "" {
-		fmt.Fprintf(&b, ", model=%s", s.Model)
-	}
-	if s.StopReason != "" {
-		fmt.Fprintf(&b, ", stop=%s", s.StopReason)
-	}
-	if len(s.Usage) > 0 {
-		in, out := s.Usage["input_tokens"], s.Usage["output_tokens"]
-		if in > 0 || out > 0 {
-			fmt.Fprintf(&b, ", tokens=%d→%d", in, out)
-		} else if tot := s.Usage["total_tokens"]; tot > 0 {
-			fmt.Fprintf(&b, ", tokens=%d", tot)
-		}
+	writeLLM(&b, s.Model, s.StopReason, s.Usage)
+	if s.TokensPerSec > 0 {
+		fmt.Fprintf(&b, ", %.1f tokens/s", s.TokensPerSec)
 	}
 	b.WriteByte(']')
 	if s.Error != "" {
 		fmt.Fprintf(&b, "\nERROR: %s", s.Error)
 	}
-	if len(s.ToolCalls) > 0 {
-		fmt.Fprintf(&b, "\nTool calls: %s", strings.Join(s.ToolCalls, ", "))
+	writeToolCalls(&b, s.ToolCalls, s.ToolInputs)
+	if s.Reasoning != "" {
+		fmt.Fprintf(&b, "\nReasoning:\n  %s", strings.ReplaceAll(s.Reasoning, "\n", "\n  "))
 	}
 	if s.Assembled != "" {
 		fmt.Fprintf(&b, "\nAssembled:\n  %s", strings.ReplaceAll(s.Assembled, "\n", "\n  "))
@@ -495,10 +359,8 @@ func (s *StreamInfo) Budgeted(budget int) *StreamInfo {
 		return nil
 	}
 	c := *s
-	if budget > 0 && len(c.Assembled) > budget {
-		cut := clipUTF8(c.Assembled, budget)
-		c.Assembled = cut + fmt.Sprintf("…(+%d bytes)", len(s.Assembled)-len(cut))
-	}
+	c.Assembled, c.Reasoning = clipNoted(c.Assembled, budget), clipNoted(c.Reasoning, budget)
+	c.ToolInputs = clipInputs(c.ToolInputs, budget)
 	per := eventBudget(budget)
 	shrink := func(evs []StreamEvent) []StreamEvent {
 		if evs == nil {

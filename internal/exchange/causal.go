@@ -22,12 +22,13 @@ type pendingRedirect struct {
 	id       int
 	fromHost string
 	hadAuth  bool
+	at       time.Time
 }
 
 type retryState struct {
 	firstID  int
 	attempts int
-	lastAt   time.Time
+	lastEnd  time.Time // when the last failed attempt finished
 }
 
 type hostConnStats struct {
@@ -115,7 +116,9 @@ func (ct *CausalTracker) Observe(e *Exchange, hasAuth bool, location string) {
 		e.Cause.RedirectFrom = pr.id
 		if pr.hadAuth && !hasAuth {
 			e.Cause.AuthStripped = true
-			ct.authDrops = append(ct.authDrops, fmt.Sprintf("#%d → #%d redirect dropped Authorization header", pr.id, e.ID))
+			if len(ct.authDrops) < maxFindings {
+				ct.authDrops = append(ct.authDrops, fmt.Sprintf("#%d → #%d redirect dropped Authorization header", pr.id, e.ID))
+			}
 		}
 	}
 	if isRedirectStatus(e.Status) && location != "" {
@@ -125,16 +128,23 @@ func (ct *CausalTracker) Observe(e *Exchange, hasAuth bool, location string) {
 			if u != nil {
 				host = u.Host
 			}
-			ct.redirects[stripDefaultPortURL(target)] = pendingRedirect{id: e.ID, fromHost: host, hadAuth: hasAuth}
+			ct.redirects[stripDefaultPortURL(target)] = pendingRedirect{id: e.ID, fromHost: host, hadAuth: hasAuth, at: t}
+			ct.prune(t)
 		}
 	}
 
 	// 2. Retry chain check.
 	if e.Kind == "http" || e.Kind == "" {
 		rKey := e.Method + " " + normURL
-		if st, ok := ct.retries[rKey]; ok && t.Sub(st.lastAt) <= 30*time.Second {
+		end := t.Add(time.Duration(e.DurationMs * float64(time.Millisecond)))
+		st, ok := ct.retries[rKey]
+		switch {
+		case ok && !t.After(st.lastEnd.Add(-startResolution)):
+			// Sent before the failed one finished: another request made in
+			// parallel, not a retry of it.
+		case ok && t.Sub(st.lastEnd) <= 30*time.Second:
 			st.attempts++
-			st.lastAt = t
+			st.lastEnd = end
 			if e.Cause == nil {
 				e.Cause = &CausalLink{}
 			}
@@ -147,8 +157,9 @@ func (ct *CausalTracker) Observe(e *Exchange, hasAuth bool, location string) {
 			} else {
 				delete(ct.retries, rKey)
 			}
-		} else if isRetryableOutcome(e) {
-			ct.retries[rKey] = retryState{firstID: e.ID, attempts: 1, lastAt: t}
+		case isRetryableOutcome(e):
+			ct.retries[rKey] = retryState{firstID: e.ID, attempts: 1, lastEnd: end}
+			ct.prune(t)
 		}
 	}
 
@@ -156,13 +167,15 @@ func (ct *CausalTracker) Observe(e *Exchange, hasAuth bool, location string) {
 	if strings.HasPrefix(e.URL, "https://") && e.Conn != nil && e.Error == nil && e.Rule == "" {
 		if u, err := url.Parse(e.URL); err == nil && u.Host != "" {
 			cs := ct.conns[u.Host]
-			if cs == nil {
+			if cs == nil && len(ct.conns) < maxTracked {
 				cs = &hostConnStats{}
 				ct.conns[u.Host] = cs
 			}
-			cs.total++
-			if e.Conn.Reused {
-				cs.reused++
+			if cs != nil {
+				cs.total++
+				if e.Conn.Reused {
+					cs.reused++
+				}
 			}
 		}
 	}
@@ -195,8 +208,43 @@ func (ct *CausalTracker) Observe(e *Exchange, hasAuth bool, location string) {
 	}
 }
 
+// startResolution is the precision of a record's start time.
+const startResolution = time.Millisecond
+
+// maxTracked bounds the tables a tracker keeps, so one following a proxy
+// that runs for weeks does not grow without end.
+const maxTracked = 4096
+
+// prune drops redirects and retries too old to be continued, and everything
+// if that is not enough.
+func (ct *CausalTracker) prune(now time.Time) {
+	if len(ct.redirects) > maxTracked {
+		for k, r := range ct.redirects {
+			if now.Sub(r.at) > time.Minute {
+				delete(ct.redirects, k)
+			}
+		}
+		if len(ct.redirects) > maxTracked {
+			clear(ct.redirects)
+		}
+	}
+	if len(ct.retries) > maxTracked {
+		for k, r := range ct.retries {
+			if now.Sub(r.lastEnd) > time.Minute {
+				delete(ct.retries, k)
+			}
+		}
+		if len(ct.retries) > maxTracked {
+			clear(ct.retries)
+		}
+	}
+}
+
+// maxFindings bounds how many findings of one sort are listed.
+const maxFindings = 20
+
 func (ct *CausalTracker) flushBurst() {
-	if ct.curRunCount >= 8 && !ct.seenNPlus[ct.curTemplate] {
+	if ct.curRunCount >= 8 && len(ct.nPlusOnes) < maxFindings && !ct.seenNPlus[ct.curTemplate] {
 		ct.seenNPlus[ct.curTemplate] = true
 		ct.nPlusOnes = append(ct.nPlusOnes, fmt.Sprintf("%d sequential GET %s (%s) — likely N+1 pattern",
 			ct.curRunCount, ct.curTemplate, formatMs(ct.curRunMs)))
@@ -294,15 +342,23 @@ type Diagnosis struct {
 	Tunnels   []string `json:"tunnels,omitempty"`
 	Slowest   []string `json:"slowest,omitempty"`
 	Insights  []string `json:"insights,omitempty"`
+	// Endpoints is where the time went, the longest total first.
+	Endpoints        []EndpointStats `json:"endpoints,omitempty"`
+	EndpointsOmitted int             `json:"endpoints_omitted,omitempty"`
+	// MaxConcurrency is the most requests in progress at one time.
+	MaxConcurrency int          `json:"max_concurrency,omitempty"`
+	Models         []ModelStats `json:"models,omitempty"`
 }
 
 // Diagnose analyses a session's exchanges into a single compact report.
 func Diagnose(list []*Exchange) Diagnosis {
 	d := Diagnosis{ByStatus: map[string]int{}}
 	ct := NewCausalTracker()
+	tally := newEndpointTally()
 	var httpList []*Exchange
 	for _, e := range list {
 		d.Exchanges++
+		tally.add(e)
 		hasAuth := len(e.Request.Headers.HTTP().Values("Authorization")) > 0
 		loc := ""
 		if e.Response != nil {
@@ -347,6 +403,7 @@ func Diagnose(list []*Exchange) Diagnosis {
 		}
 	}
 	d.Insights = ct.Insights()
+	d.Endpoints, d.EndpointsOmitted, d.Models, d.MaxConcurrency = tally.result()
 	sort.Slice(httpList, func(i, j int) bool { return httpList[i].DurationMs > httpList[j].DurationMs })
 	for i := 0; i < len(httpList) && i < 3; i++ {
 		e := httpList[i]
@@ -394,6 +451,23 @@ func (d Diagnosis) String() string {
 	writeSection("Bodies cut short", d.CutBodies)
 	writeSection("Relayed non-HTTP tunnels", d.Tunnels)
 	writeSection("Slowest exchanges", d.Slowest)
+	var eps, models []string
+	repeated := false
+	for _, s := range d.Endpoints {
+		repeated = repeated || s.Count > 1
+		eps = append(eps, s.String())
+	}
+	if d.EndpointsOmitted > 0 {
+		eps = append(eps, fmt.Sprintf("(%d more)", d.EndpointsOmitted))
+	}
+	// With one request to each, this would only repeat the list of requests.
+	if repeated {
+		writeSection(fmt.Sprintf("Endpoints by total time (at most %d requests at once)", d.MaxConcurrency), eps)
+	}
+	for _, m := range d.Models {
+		models = append(models, m.String())
+	}
+	writeSection("Language models", models)
 	if len(d.Insights) == 0 && len(d.HardErrors) == 0 && len(d.SoftErrors) == 0 && len(d.HTTP4xx5xx) == 0 && len(d.CutBodies) == 0 {
 		b.WriteString("\nNo errors or causal anomalies detected.\n")
 	}

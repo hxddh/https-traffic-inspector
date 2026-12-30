@@ -176,7 +176,7 @@ func TestRaw_RoundTrip(t *testing.T) {
 // Regression: Object had no UnmarshalJSON, so a record holding decoded gRPC
 // fields could not be read back by query or replay.
 func TestRendered_GRPCRoundTrips(t *testing.T) {
-	msgs, _ := DecodeGRPC(append([]byte{0, 0, 0, 0, 2}, 0x08, 0x05))
+	msgs, _ := DecodeGRPC(append([]byte{0, 0, 0, 0, 2}, 0x08, 0x05), "")
 	b, err := json.Marshal(Rendered{Size: 7, GRPC: msgs})
 	if err != nil {
 		t.Fatal(err)

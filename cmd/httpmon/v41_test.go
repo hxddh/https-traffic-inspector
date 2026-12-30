@@ -114,7 +114,7 @@ func TestFollow_SessionStartedAgain(t *testing.T) {
 
 	got := make(chan string, 4)
 	stop := make(chan os.Signal)
-	go followFrom(dir, path, fi.Size(), stop, time.After(5*time.Second), func(e *exchange.Exchange) bool { //nolint:errcheck
+	go followFrom(dir, path, fi.Size(), stop, time.After(5*time.Second), nil, func(e *exchange.Exchange) bool { //nolint:errcheck
 		got <- e.URL
 		return false
 	})
@@ -300,7 +300,7 @@ func TestFollow_AcrossTwoRotations(t *testing.T) {
 	var got []int
 	done := make(chan struct{})
 	go func() {
-		followFrom(dir, cur, fi.Size(), nil, time.After(5*time.Second), func(e *exchange.Exchange) bool { //nolint:errcheck
+		followFrom(dir, cur, fi.Size(), nil, time.After(5*time.Second), nil, func(e *exchange.Exchange) bool { //nolint:errcheck
 			got = append(got, e.ID)
 			return e.ID < 3
 		})

@@ -171,7 +171,7 @@ with one of those names, write `httpmon -- query …`.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--format` | _(auto)_ | `text`, `summary` or `json`. Default: `text` when output is a terminal, `summary` otherwise. `$HTTPMON_FORMAT` sets it for every run. |
-| `--fail-on` | _(none)_ | Exit `3` if any exchange matches: status classes (`5xx`), codes (`404`), `error` (no response), `app_error` (HTTP-200 SSE/GraphQL/JSON-RPC/gRPC error) or `incomplete`, comma-separated. `$HTTPMON_FAIL_ON`. |
+| `--fail-on` | _(none)_ | Exit `3` if any exchange matches: status classes (`5xx`), codes (`404`), `error` (no response), `app_error` (HTTP-200 SSE/GraphQL/JSON-RPC/gRPC error), `cut` (a body that broke off on an error) or `incomplete`, comma-separated. `$HTTPMON_FAIL_ON`. |
 | `-o`, `--output` | _(stderr)_ | Write httpmon's output to a file; `-` for stdout. |
 | `--session` | _(none)_ | Keep every exchange, with its raw bytes, in this named session (see [Sessions](#sessions)). |
 | `--session-dir` | _(none)_ | Keep the session in this directory instead. |
@@ -191,6 +191,7 @@ with one of those names, write `httpmon -- query …`.
 | `--max-capture` | `1048576` | Maximum bytes of each body kept in a session and for decoding. |
 | `--insecure-upstream` | `false` | Skip TLS certificate verification for upstream servers. |
 | `--upstream-proxy` | _(env)_ | Proxy for httpmon's own upstream requests. Defaults to `HTTP_PROXY`/`HTTPS_PROXY`. |
+| `--client-cert`, `--client-key` | _(none)_ | PEM certificate and key to present to upstream servers that ask for one (mutual TLS). The key may be in the certificate's file. Also on `replay`. |
 | `--port` | `0` | Proxy listen port. `0` picks a random free port. |
 | `--listen` | `127.0.0.1` | Address the proxy listens on. Only loopback is safe. |
 | `--cert-ttl` | `1h` | How long per-host TLS certificates are cached. `0` disables caching. |
@@ -203,7 +204,8 @@ Defaults for most options can be kept in [settings files](#settings-files).
 
 | Code | Meaning |
 |------|---------|
-| _(command's code)_ | The wrapped command's own exit code is passed through. |
+| _(command's code)_ | The wrapped command's own exit code is passed through; `128+N` when signal N killed it, as in a shell. |
+| `126`, `127` | The command could not be run, or was not found. |
 | `1` | httpmon failed to start. For `query` / `replay`: the session could not be read. For `diff`: the sessions differ. |
 | `2` | `replay --fail-on-diff`: at least one response differed from the recording. For `diff`: a session could not be read. |
 | `3` | `--fail-on`: the command exited 0, but an exchange matched. |
@@ -223,7 +225,6 @@ httpmon query run1 --diagnose                       # one-call causal & error re
 httpmon query run1 --status 5xx,error,app_error     # what failed (200 soft errors included)
 httpmon query run1 --id 10                          # full X-ray: timings, TLS, JWT/CORS, body
 httpmon query run1 --id 10 --body response          # its decoded body
-```
 
 # does the code handle the API being down?
 httpmon --mock 'POST api.example.com/v1/orders => 503' npm test
@@ -335,7 +336,9 @@ Cookie: session=4f2a…(32 chars); theme=…(4 chars)
 `--show-secrets` shows them. Sessions keep credentials — replay needs them —
 in a directory readable by its owner only; `--redact` masks them there too.
 `query`, `--format curl`, `--format har` and MCP results mask them unless
-`--show-secrets`. Bodies are not masked.
+`--show-secrets`. Bodies are not masked, and neither is the wrapped command's
+own command line, which the run's `start` event and the session's metadata
+quote: a secret passed as an argument appears there.
 
 ---
 
@@ -378,6 +381,8 @@ httpmon query api-test                          # one line per exchange, and a d
 httpmon query api-test --diagnose               # failures, 200 soft errors, bottlenecks, causal insights
 httpmon query api-test --status 5xx,error,app_error # filter: also --method, --url, --error, --rule
 httpmon query api-test --grep '(?i)order_id'    # search URLs, headers, streams, parts and bodies
+httpmon query api-test --status cut             # bodies that broke off partway
+httpmon query api-test --trace 4bf92f35…        # by trace, span or request id
 httpmon query api-test --id 10                  # full X-ray (--format text|json)
 httpmon query api-test --id 10 --body response  # its decoded body, untruncated
 httpmon query api-test --id 10 --format curl    # a curl command that sends it again
@@ -391,6 +396,10 @@ httpmon query proxy --wait --status 5xx         # block until the next 5xx, prin
 prints the first matching exchange that happens after it starts (with
 `--after ID`, also ones already recorded above that id) and exits; `--timeout`
 (default 30s) ends the wait with exit code 4.
+
+`--diagnose` also groups the requests by endpoint — count, failures, p50/p95,
+bytes, identical repeats — with the most requests in progress at once, and adds
+up the calls and tokens of each language model.
 
 Bodies are re-rendered from the raw bytes within `--max-body` (default 4000 for
 query), and credentials are masked unless `--show-secrets`. `--body` writes the
@@ -444,7 +453,8 @@ Requests are re-sent byte for byte, gRPC calls included, and responses are
 compared after removing their `Content-Encoding`. An exchange that cannot be
 reproduced faithfully is skipped with the reason: a WebSocket connection, an
 exchange that got no response, a request body only partly recorded, or
-credentials masked by `--redact`.
+credentials masked by `--redact`. A request may take `--timeout` (default 2m),
+its response body included.
 
 ### Mock, fault and map rules
 
@@ -473,6 +483,7 @@ httpmon --fault 'POST */pay [header X-Test-Fail] => reset' npm test
   share of matching requests.
 - **map** sends a host's requests to another host, port or scheme. The URL
   shown is the one the client used.
+- WebSocket handshakes follow **map** and **header** rules, not mocks or faults.
 - **header** sets or removes a request header before it is sent, or a
   response header before the client gets it. Every matching header rule
   applies, in order.
@@ -504,7 +515,9 @@ services already running. It uses the persistent CA — trust its certificate
 (printed on start) once on each device. `httpmon env` prints the same
 environment httpmon gives a wrapped command — proxy, CA bundles,
 `JAVA_TOOL_OPTIONS` — for `sh`, `fish` or `powershell` (`--unset` undoes it).
-All the capture options apply: `--mock`, `--fault`, `--filter`, `--fail-on`…
+Opening the proxy's own address in a browser shows a page that offers the CA
+certificate for download (`/httpmon-ca.crt`), which is the easy way to get it
+onto a phone. All the capture options apply: `--mock`, `--fault`, `--filter`, `--fail-on`…
 
 ### Interactive UI on a session — `httpmon ui`
 
@@ -526,11 +539,11 @@ outcome; `--read-only` turns that off.
 ```
 
 Tools: `list_sessions`, `diagnose_session`, `query_exchanges` (status, method,
-URL, grep, rule filters), `get_exchange`, `get_body`, `wait_for_exchange`
+URL, grep, trace, rule filters), `get_exchange`, `get_body`, `wait_for_exchange`
 (blocks up to 60 s without stalling concurrent MCP requests, and honours
 `notifications/cancelled`), `export_curl`, `in_flight`, `diff_sessions`
 (`ignore` paths supported). With `--allow-mutations`, also `add_rule`,
-`clear_rules` and `replay_exchange`. Results are masked unless `--show-secrets`.
+`clear_rules` and `replay_exchange` (`timeout_sec`, default 30). Results are masked unless `--show-secrets`.
 
 ### Settings files
 
@@ -580,21 +593,38 @@ its JSON Schema; v5 writes `"v": 4` and still reads `"v": 3` records):
 
 - `headers` map each name to its values; repeated headers such as `Set-Cookie` stay separate.
 - A body is decoded from its `Content-Encoding` and given as `json` (a JSON
-  value), `sse` (Server-Sent Events / NDJSON event stream with `llm` delta
-  assembly), `multipart` (form-data parts), `text`, `grpc` (messages decoded
+  value), `stream` (Server-Sent Events or NDJSON, with a language model's
+  output assembled), `parts` (multipart form data), `text`, `grpc` (messages decoded
   without a schema: keys are field numbers) or `binary`. `size` is the bytes on
-  the wire. When the rendering is shortened `truncated` is `true`; JSON is
+  the wire, `decoded_size` the size once decompressed. When the rendering is shortened `truncated` is `true`; JSON is
   shortened by structure — `"…(+37 more items)"` — and stays valid.
+- A language model's response, streamed (`body.stream`) or not (`body.llm`),
+  is described in the same terms for OpenAI, Anthropic, Gemini and Ollama
+  formats: `model`, `assembled` text, `reasoning`, `tool_calls` (names) and
+  `tool_inputs` (each call's arguments), `stop_reason`, and `usage` with
+  cached and reasoning tokens. A stream adds `tokens_per_sec`.
+- `body.flow` says how a body that took 100 ms or more arrived: its rate, and
+  its longest pause — how long, after how many bytes, and whether the
+  `upstream` or the `client` was waited for. A download the server paused for
+  a second or more shows `[stalled 1.2s at 10 KB]` in its summary line.
+- `client` names the client connection a request arrived on (`conn_id`), which
+  tells apart the processes of one command. `informational` lists 1xx
+  responses such as `103 Early Hints`.
 - In a session, each body also has `raw`: the wire bytes, UTF-8 or base64.
 - `timings` records 6-phase latency (`dns_ms`, `tcp_ms`, `tls_ms`, `send_ms`,
   `wait_ms`, `recv_ms`); `ttft_ms` records time to first body chunk; `conn`
   records connection reuse, the resolved `dns_addrs`, TLS version/cipher/ALPN
   and session resumption, and the presented certificate (`cert_sans`, validity,
-  `cert_chain`).
+  `cert_chain`). `attempts` lists every address dialled when there was more
+  than one, and `idle_ms` how long a reused connection had been idle. For a
+  WebSocket, `timings` and `conn` describe the handshake.
 - `app_error` surfaces application-layer errors hidden inside HTTP 200 responses
   (GraphQL `errors[]`, JSON-RPC `error`, mid-stream SSE/LLM error frames).
 - `meta` extracts zero-leak semantic metadata (`auth` scheme + safe JWT claims,
-  `rate_limit`, `cache`, `cors` mismatch diagnostics, `graphql_op`, and the
+  `rate_limit`, `cache`, `cors` mismatch diagnostics, `graphql_op`, `rpc_method`
+  (JSON-RPC, with the tool name for MCP: `tools/call search`), `trace` ids,
+  `cache_policy` (may it be cached, and why not), `cookies` set, without values
+  but with the `problem` that makes a browser reject one, and the
   server's own `server_timing` breakdown from the `Server-Timing` header); `cause`
   links redirects (`redirect_from`, `auth_stripped`) and retries (`retry_of`,
   `attempt`).
@@ -606,11 +636,14 @@ its JSON Schema; v5 writes `"v": 4` and still reads `"v": 3` records):
   or `client`), the error `kind`, and `received`/`expected` bytes — a download
   the server reset partway is no longer indistinguishable from a complete one.
   Kinds: `dns`, `refused`, `timeout`, `tls_verify`, `tls_handshake`,
-  `client_tls_untrusted`, `reset`, `proxy`, `canceled`, `injected`, `other`.
+  `client_tls_untrusted` (the client rejected httpmon's certificate),
+  `client_tls_handshake` (its handshake failed for another reason), `reset`, `proxy`, `canceled`, `injected`, `other`.
 - `"rule"` names the mock, fault, map or header rules that touched the exchange.
 - gRPC calls have `"grpc": {"code", "name", "message"}`; WebSocket connections
   `"kind": "websocket"` and `"websocket": {"messages": […]}`; opaque non-HTTP
-  `CONNECT` pipes `"kind": "tunnel"` and `"tunnel": {"bytes": …}`.
+  `CONNECT` pipes `"kind": "tunnel"` and `"tunnel": {"bytes_up": …, "bytes_down": …}`, with
+  `open` when it outlived the run. A client that finished its TLS handshake
+  and left without a request is a `connect` with `"tunnel": {"unused": true}`.
 
 ---
 
@@ -643,6 +676,9 @@ exits. The UI needs a terminal — agents should use the summary or JSON formats
 
 - **Decompression**: `gzip`, `deflate`, `br` and `zstd`, chained encodings
   included. The stream is forwarded unmodified; only the display is decoded.
+- **Transparency**: the client and the server see what they would without
+  httpmon: headers are neither added nor guessed, 1xx responses are passed on,
+  and a body the server breaks off is broken off for the client too.
 - **Streaming**: bodies are forwarded as they arrive and sampled alongside;
   headers appear immediately, the body when the stream ends.
 - **HTTP/2** is negotiated with each side independently, cleartext HTTP/2 with
@@ -675,7 +711,7 @@ trusts the CA.
 
 5.0 bumps the Go module path to `…/v5/cmd/httpmon@latest` and the exchange
 record version to `v: 4` (`v: 3` session and NDJSON files are still read by
-`query`, `diff`, `replay` and `mock --from`). Project `.httpmon.toml` files can
+`query`, `diff`, `replay` and `mock`). Project `.httpmon.toml` files can
 no longer set `mock_from`, reference `@FILE` mocks outside the project
 directory, or set any credential header.
 
@@ -702,8 +738,9 @@ queried, diffed and replayed by path.
 - **WebSocket over HTTP/2 (RFC 8441) is not supported**; clients fall back to HTTP/1.1, which works.
 - **Cleartext HTTP/2 cannot be sent through `--upstream-proxy`.**
 - **A JVM that does not see `JAVA_TOOL_OPTIONS`** — for example a Gradle daemon already running before httpmon started — is not configured. Stop it first (`./gradlew --stop`).
+- **On Windows, a session being read cannot start again under the same name.** The new run stops with an error while `httpmon ui`, `query --follow` or `query --wait` reads the session; end the reader first.
 - **On Windows, a session being read is not rotated.** Windows cannot rename a file another process has open, so while `httpmon ui` or `query --follow` reads a session, it grows past `--max-session-size` and is rotated once the reader lets go.
-- **Rules match on host, path, query parameters and request headers**, not on bodies, and do not apply to WebSocket connections.
+- **Rules match on host, path, query parameters and request headers**, not on bodies, and only `--map` and `--header` rules apply to WebSocket handshakes.
 - **Bodies are capped.** Output shows about `--max-body` bytes; sessions and decoding keep `--max-capture` bytes, buffered per request. The summary and JSON outputs keep only what they use: the summary only JSON, SSE or NDJSON responses needed for error extraction, JSON output nothing of a binary body.
 - **Masking covers headers and URLs, not bodies.**
 

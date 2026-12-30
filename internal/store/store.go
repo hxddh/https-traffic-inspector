@@ -119,7 +119,7 @@ func entryOf(e *exchange.Exchange, off int64, n int) Entry {
 	en := Entry{ID: e.ID, Off: off, Len: n, Method: e.Method, URL: e.URL, Status: e.Status,
 		WS: e.WebSocket != nil, DurMs: e.DurationMs, Rule: e.Rule, Time: e.Time, Summary: SummaryOf(e)}
 	switch {
-	case e.Kind == "tunnel":
+	case e.Tunnel != nil:
 		en.ErrKind = "tunnel"
 	case e.Error != nil:
 		en.ErrKind = e.Error.Kind

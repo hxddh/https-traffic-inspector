@@ -139,7 +139,10 @@ func completeExchange(id int, r capturedRequest, rs capturedResponse) {
 // recordTunnelExchange records a CONNECT tunnel event (a client TLS handshake
 // rejection, or a relayed non-HTTP tunnel) as a first-class exchange.
 func recordTunnelExchange(kind, targetURL string, status int, startTime time.Time, dur time.Duration, errInfo *exchange.Error, tun *exchange.TunnelInfo) {
-	id := nextReqID()
+	recordTunnel(nextReqID(), kind, targetURL, status, startTime, dur, errInfo, tun)
+}
+
+func recordTunnel(id int, kind, targetURL string, status int, startTime time.Time, dur time.Duration, errInfo *exchange.Error, tun *exchange.TunnelInfo) {
 	e := &exchange.Exchange{
 		V:          exchange.Version,
 		Session:    recordSession,

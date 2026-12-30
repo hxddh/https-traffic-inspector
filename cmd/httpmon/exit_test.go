@@ -173,7 +173,7 @@ func TestReplay_GRPCCallFromRecord(t *testing.T) {
 	os.WriteFile(path, append(data, '\n'), 0o600) //nolint:errcheck
 
 	out := captureText(t)
-	if code := replayFile(path, "", 0, true); code != 0 {
+	if code := replayFile(path, "", 0, 0, true); code != 0 {
 		t.Fatalf("exit = %d, want 0; output:\n%s", code, out.String())
 	}
 	if len(got) != 1 || !bytes.Equal(got[0], reqFrame) {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hxddh/https-traffic-inspector/v5/internal/exchange"
+	"github.com/hxddh/https-traffic-inspector/v5/internal/rules"
 	"github.com/hxddh/https-traffic-inspector/v5/internal/textsafe"
 )
 
@@ -52,6 +53,10 @@ func drainInflight(max time.Duration) {
 func forwardRequest(w http.ResponseWriter, req *http.Request, client *http.Client, keepHost bool) {
 	inflight.Add(1)
 	defer inflight.Add(-1)
+
+	// An HTTP/1 server otherwise stops reading the request as soon as the
+	// response starts, cutting off an upload the upstream answers early.
+	http.NewResponseController(w).EnableFullDuplex() //nolint:errcheck // HTTP/2 always is
 
 	// A body known to be empty must reach the transport as http.NoBody, or it
 	// reads as "length unknown" and goes upstream as Transfer-Encoding:
@@ -96,7 +101,18 @@ func forwardRequest(w http.ResponseWriter, req *http.Request, client *http.Clien
 	if m := rule.mapTo; m != nil {
 		// Mapped: the request goes to, and names, the other host.
 		proxyReq.URL.Scheme, proxyReq.URL.Host, proxyReq.Host = m.scheme, m.host, m.host
-		client = upstreamClient
+		if client != h2cClient || m.scheme == "https" {
+			client = upstreamClient
+		}
+		if isSelfURL(proxyReq.URL) {
+			err := fmt.Errorf("--map sends this request to httpmon itself (%s)", m.host)
+			proxyReq.Body.Close() //nolint:errcheck
+			if shouldLog {
+				logFailure(reqID, facts, err)
+			}
+			http.Error(w, "httpmon: "+err.Error(), http.StatusLoopDetected)
+			return
+		}
 	}
 	proxyReq.Header = req.Header.Clone()
 	proxyReq.ContentLength = req.ContentLength
@@ -105,8 +121,11 @@ func forwardRequest(w http.ResponseWriter, req *http.Request, client *http.Clien
 	proxyReq.Header.Del("Expect")
 	removeHopByHopHeaders(proxyReq.Header)
 	applyHeaderRules(rule.headers, "request", proxyReq.Header)
+	noDefaultUserAgent(proxyReq.Header)
 
+	stop1xx := relay1xx(w, req, tr)
 	resp, err := client.Do(proxyReq)
+	stop1xx()
 	if err != nil {
 		canceled := errors.Is(err, context.Canceled)
 		if shouldLog {
@@ -117,7 +136,7 @@ func forwardRequest(w http.ResponseWriter, req *http.Request, client *http.Clien
 		warnTLSVerification(req.URL.Hostname(), err)
 		// The client gets the same description the output shows: its own
 		// URL rather than the dialled address, and the kind of failure.
-		info := exchange.Describe(err, requestDisplayURL(req))
+		info := exchange.Describe(err, textsafe.MaskURL(requestDisplayURL(req)))
 		http.Error(w, "httpmon: "+info.Kind+": "+info.Message, http.StatusBadGateway)
 		return
 	}
@@ -136,18 +155,30 @@ func forwardRequest(w http.ResponseWriter, req *http.Request, client *http.Clien
 		h[k] = v
 	}
 	removeHopByHopHeaders(h)
+	noDefaultResponseHeaders(h)
 	w.WriteHeader(resp.StatusCode)
 
 	// Flush as the body is written: buffering here would hold a streaming
-	// response until the stream ended.
+	// response until the stream ended. The head goes out at once when a body
+	// follows, so a client sees it as early as it would directly.
 	fl, _ := w.(http.Flusher)
+	if fl != nil && resp.ContentLength != 0 && req.Method != http.MethodHead {
+		fl.Flush()
+	}
 	if rule.reset > 0 {
 		// A "reset after" fault: part of the body, then a dropped connection.
 		copyFlushing(w, io.LimitReader(resp.Body, rule.reset), fl) //nolint:errcheck
 		resp.Body.Close()                                          //nolint:errcheck
 		panic(http.ErrAbortHandler)
 	}
-	copyFlushing(w, resp.Body, fl) //nolint:errcheck
+	if err := copyFlushing(w, resp.Body, fl); err != nil {
+		// The body broke off. Returning normally would end the response as if
+		// it were complete, and the client would take half of it for the
+		// whole; aborting breaks the client's connection (or HTTP/2 stream)
+		// the way the upstream's broke.
+		resp.Body.Close() //nolint:errcheck
+		panic(http.ErrAbortHandler)
+	}
 
 	// Trailers are known only once the body has been read. gRPC carries its
 	// status in them, so dropping them breaks every call.
@@ -166,6 +197,10 @@ func handleHTTP(w http.ResponseWriter, req *http.Request) {
 		u.Host = req.Host
 	}
 	req.URL = &u
+	if isSelfURL(req.URL) {
+		serveSelf(w, req)
+		return
+	}
 
 	if isWebSocketUpgrade(req) {
 		handleWebSocket(w, req, false)
@@ -203,21 +238,63 @@ func handleWebSocket(w http.ResponseWriter, req *http.Request, useTLS bool) {
 		return
 	}
 
+	// --map and request --header rules apply to the handshake as they do to
+	// any request; mocks and faults do not.
+	out, name := req, req.URL.Hostname()
+	if n := upstreamName(clientConnOf(req), req.URL); n != "" {
+		name = n
+	}
+	var hdrRules []*rules.Rule
+	if !activeRules.Empty() {
+		target := req.URL.Path
+		if req.URL.RawQuery != "" {
+			target += "?" + req.URL.RawQuery
+		}
+		host := req.Host
+		if host == "" {
+			host = req.URL.Host
+		}
+		d := activeRules.Decide(req.Method, stripDefaultPort(host, req.URL.Scheme), target, req.Header)
+		hdrRules = d.Headers
+		for _, h := range hdrRules {
+			if facts != nil {
+				setRuleLabel(reqID, h.Label())
+			}
+		}
+		out = req.Clone(req.Context())
+		applyHeaderRules(hdrRules, "request", out.Header)
+		if m := d.Map; m != nil {
+			if facts != nil {
+				setRuleLabel(reqID, m.Label())
+			}
+			out.URL.Scheme, out.URL.Host, out.Host = m.To.Scheme, m.To.Host, m.To.Host
+			useTLS, name = m.To.Scheme == "https", out.URL.Hostname()
+		}
+	}
+	noDefaultUserAgent(out.Header)
+
 	port := "80"
 	if useTLS {
 		port = "443"
 	}
-	hostport := hostPortDefault(req.URL, port)
-	upConn, err := dialUpstream(hostport, req.URL.Hostname(), useTLS)
+	hostport := hostPortDefault(out.URL, port)
+	ctx, tr := withUpstreamTrace(req.Context())
+	upConn, err := dialUpstream(ctx, hostport, name, useTLS)
 	if err != nil {
 		if shouldLog {
-			logFailure(reqID, facts, err)
+			logFailureTraced(reqID, facts, err, tr)
 		}
-		warnTLSVerification(req.URL.Hostname(), err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		warnTLSVerification(name, err)
+		http.Error(w, textsafe.MaskURL(err.Error()), http.StatusBadGateway)
 		return
 	}
 	defer upConn.Close()
+	var cs *tls.ConnectionState
+	if tc, ok := upConn.(*tls.Conn); ok {
+		st := tc.ConnectionState()
+		cs = &st
+	}
+	tr.gotConn(upConn, cs)
 
 	clientConn, rw, err := hj.Hijack()
 	if err != nil {
@@ -228,7 +305,9 @@ func handleWebSocket(w http.ResponseWriter, req *http.Request, useTLS bool) {
 	}
 	defer clientConn.Close()
 	// The upstream sees the request as the client sent it, Host included.
-	spliceWebSocket(upConn, req, clientConn, rw.Writer, rw.Reader, reqID, facts)
+	spliceWebSocket(upConn, out, clientConn, rw.Writer, rw.Reader, reqID, facts, tr, func(h http.Header) {
+		applyHeaderRules(hdrRules, "response", h)
+	})
 }
 
 // ---- CONNECT tunnels ----
@@ -238,6 +317,10 @@ func handleWebSocket(w http.ResponseWriter, req *http.Request, useTLS bool) {
 // (HTTP/1.1, or HTTP/2 with prior knowledge, which is how an insecure gRPC
 // client talks through a proxy).
 func handleConnect(w http.ResponseWriter, r *http.Request) {
+	if isSelfTarget(r.Host) {
+		http.Error(w, "httpmon: this is the proxy's own address", http.StatusLoopDetected)
+		return
+	}
 	currentSink().connect(r.Host)
 	startTime := time.Now()
 	shouldLog := matchesFilter(r)
@@ -293,33 +376,54 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 			relayOpaque(conn, r.Host, host, shouldLog, startTime)
 			return
 		}
-		plainTunnels.serve(conn, r.Host)
+		plainTunnels.serve(conn, newTunnelClient(r, startTime, false))
 		return
 	}
 	clientConn.SetReadDeadline(time.Now().Add(tunnelSetupTimeout)) //nolint:errcheck
 
-	cert, err := generateCert(host)
-	if err != nil {
-		noticef("certificate for %s: %v", host, err)
-		clientConn.Close() //nolint:errcheck
-		return
-	}
 	tlsConn := tls.Server(conn, &tls.Config{
-		Certificates: []tls.Certificate{*cert},
-		NextProtos:   []string{"h2", "http/1.1"},
+		// The client checks the certificate against the name it sent as SNI,
+		// which need not be the CONNECT target: a client that resolved the
+		// name itself connects to an IP address.
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if hello.ServerName != "" {
+				return generateCert(hello.ServerName)
+			}
+			return generateCert(host)
+		},
+		NextProtos: []string{"h2", "http/1.1"},
 	})
 	if err := tlsConn.Handshake(); err != nil {
-		msg := fmt.Sprintf("TLS handshake with the client for %s failed: %v (does the client trust httpmon's CA?)", host, err)
+		kind, msg := describeClientTLSError(host, err)
 		noticef("%s", msg)
 		if shouldLog {
 			recordTunnelExchange("connect", "https://"+stripDefaultPort(r.Host, "https"), 0, startTime, time.Since(startTime),
-				&exchange.Error{Kind: exchange.KindClientTLS, Message: msg}, nil)
+				&exchange.Error{Kind: kind, Message: msg}, nil)
 		}
 		clientConn.Close() //nolint:errcheck
 		return
 	}
 	clientConn.SetReadDeadline(time.Time{}) //nolint:errcheck
-	tlsTunnels.serve(tlsConn, r.Host)
+	c := newTunnelClient(r, startTime, shouldLog)
+	c.sni = tlsConn.ConnectionState().ServerName
+	tlsTunnels.serve(tlsConn, c)
+}
+
+// describeClientTLSError tells a client that rejected httpmon's certificate
+// from one whose handshake failed for another reason, so that nobody goes
+// looking for a CA problem that is not there.
+func describeClientTLSError(host string, err error) (kind, msg string) {
+	msg = fmt.Sprintf("TLS handshake with the client for %s failed: %v", host, err)
+	text := err.Error()
+	switch {
+	case strings.Contains(text, "remote error") &&
+		(strings.Contains(text, "certificate") || strings.Contains(text, "unknown authority")):
+		return exchange.KindClientTLS, msg + " (does the client trust httpmon's CA?)"
+	case errors.Is(err, io.EOF), exchange.Classify(err) == exchange.KindReset:
+		// Some clients say nothing when they distrust a certificate.
+		return exchange.KindClientTLSOther, msg + " (the client closed the connection; it may have given up, or may not trust httpmon's CA)"
+	}
+	return exchange.KindClientTLSOther, msg
 }
 
 const (
@@ -344,7 +448,7 @@ func relayOpaque(client net.Conn, target, host string, shouldLog bool, startTime
 	if !jsonMode && !tuiMode && !summaryMode {
 		emitText(paint(colYellow, fmt.Sprintf("    %s: not HTTP, relayed without inspection", textsafe.Line(target))) + "\n\n")
 	}
-	up, err := dialUpstream(target, host, false)
+	up, err := dialUpstream(context.Background(), target, host, false)
 	if err != nil {
 		noticef("tunnel to %s failed: %v", target, err)
 		if shouldLog {
@@ -353,18 +457,73 @@ func relayOpaque(client net.Conn, target, host string, shouldLog bool, startTime
 		client.Close() //nolint:errcheck
 		return
 	}
-	var upBytes, downBytes int64
+	inflightTunnels.Add(1)
+	defer inflightTunnels.Add(-1)
+	t := &openTunnel{target: target, start: startTime}
+	if shouldLog {
+		t.id = nextReqID()
+		openTunnels.Store(t, struct{}{})
+	}
 	done := make(chan struct{}, 2)
-	go func() { n, _ := io.Copy(up, client); upBytes = n; closeWrite(up); done <- struct{}{} }()       //nolint:errcheck
-	go func() { n, _ := io.Copy(client, up); downBytes = n; closeWrite(client); done <- struct{}{} }() //nolint:errcheck
+	go func() { io.Copy(countWriter{up, &t.up}, client); closeWrite(up); done <- struct{}{} }()       //nolint:errcheck
+	go func() { io.Copy(countWriter{client, &t.down}, up); closeWrite(client); done <- struct{}{} }() //nolint:errcheck
 	<-done
 	<-done
 	up.Close()     //nolint:errcheck
 	client.Close() //nolint:errcheck
 	if shouldLog {
-		recordTunnelExchange("tunnel", target, http.StatusOK, startTime, time.Since(startTime), nil,
-			&exchange.TunnelInfo{Target: target, BytesUp: upBytes, BytesDown: downBytes})
+		t.record(false)
 	}
+}
+
+// openTunnel is a relayed tunnel; those still open when the run ends are
+// recorded as such rather than lost.
+type openTunnel struct {
+	id       int
+	target   string
+	start    time.Time
+	up, down atomic.Int64
+	once     sync.Once
+}
+
+var (
+	openTunnels     sync.Map // *openTunnel -> struct{}
+	inflightTunnels atomic.Int64
+)
+
+func (t *openTunnel) record(open bool) {
+	t.once.Do(func() {
+		openTunnels.Delete(t)
+		recordTunnel(t.id, "tunnel", t.target, http.StatusOK, t.start, time.Since(t.start), nil,
+			&exchange.TunnelInfo{Target: t.target, BytesUp: t.up.Load(), BytesDown: t.down.Load(), Open: open})
+	})
+}
+
+// finishTunnels gives tunnels a moment to close -- the command's exit closes
+// its end of them -- and records those that stay open.
+func finishTunnels() {
+	deadline := time.Now().Add(tunnelDrainTimeout)
+	for inflightTunnels.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	openTunnels.Range(func(k, _ any) bool {
+		k.(*openTunnel).record(true)
+		return true
+	})
+}
+
+const tunnelDrainTimeout = 300 * time.Millisecond
+
+// countWriter counts what is written through it.
+type countWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
+
+func (c countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n.Add(int64(n))
+	return n, err
 }
 
 // closeWrite half-closes c when it supports it, so each direction of a
@@ -397,7 +556,7 @@ type tunnelServer struct {
 	once    sync.Once
 	h2c     bool // cleartext: accept HTTP/2 with prior knowledge
 	ln      *connListener
-	targets sync.Map // net.Conn -> CONNECT target (host:port)
+	clients sync.Map // net.Conn -> *clientConn
 }
 
 var (
@@ -405,12 +564,55 @@ var (
 	plainTunnels = &tunnelServer{h2c: true}
 )
 
-type tunnelTargetKey struct{}
+// clientConn is one connection from a client: directly to the proxy, or the
+// connection inside a CONNECT tunnel, which keeps the outer one's id.
+type clientConn struct {
+	id     int
+	addr   string
+	target string // the CONNECT target (host:port), in a tunnel
+	sni    string // the name the client asked for in its TLS handshake
+	start  time.Time
+	log    bool // record the connection if it closes without a request
+	served atomic.Bool
+}
 
-func (t *tunnelServer) serve(c net.Conn, target string) {
+type clientConnKey struct{}
+
+var clientConnIDs atomic.Int64
+
+// withClientConn numbers a connection accepted by the proxy.
+func withClientConn(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, clientConnKey{}, &clientConn{id: int(clientConnIDs.Add(1)), addr: c.RemoteAddr().String()})
+}
+
+func clientConnOf(r *http.Request) *clientConn {
+	c, _ := r.Context().Value(clientConnKey{}).(*clientConn)
+	return c
+}
+
+func newTunnelClient(connect *http.Request, start time.Time, log bool) *clientConn {
+	c := &clientConn{target: connect.Host, start: start, log: log}
+	if outer := clientConnOf(connect); outer != nil {
+		c.id, c.addr = outer.id, outer.addr
+	}
+	return c
+}
+
+func (t *tunnelServer) serve(c net.Conn, client *clientConn) {
 	t.once.Do(t.start)
-	t.targets.Store(c, target)
+	t.clients.Store(c, client)
 	t.ln.push(c)
+}
+
+// closed records a tunnel the client closed right after its TLS handshake,
+// without sending a request. A client that rejects the certificate only after
+// the handshake looks like this, and would otherwise leave no trace.
+func (c *clientConn) closed() {
+	if !c.log || c.served.Load() {
+		return
+	}
+	recordTunnelExchange("connect", "https://"+stripDefaultPort(c.target, "https"), http.StatusOK, c.start, time.Since(c.start), nil,
+		&exchange.TunnelInfo{Target: c.target, Unused: true})
 }
 
 func (t *tunnelServer) start() {
@@ -418,14 +620,16 @@ func (t *tunnelServer) start() {
 	srv := &http.Server{
 		Handler: http.HandlerFunc(handleTunnelRequest),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			if target, ok := t.targets.Load(c); ok {
-				return context.WithValue(ctx, tunnelTargetKey{}, target)
+			if client, ok := t.clients.Load(c); ok {
+				return context.WithValue(ctx, clientConnKey{}, client)
 			}
 			return ctx
 		},
 		ConnState: func(c net.Conn, s http.ConnState) {
 			if s == http.StateClosed || s == http.StateHijacked {
-				t.targets.Delete(c)
+				if client, ok := t.clients.LoadAndDelete(c); ok && s == http.StateClosed {
+					client.(*clientConn).closed()
+				}
 			}
 		},
 		ReadHeaderTimeout: 30 * time.Second,
@@ -444,13 +648,14 @@ func (t *tunnelServer) start() {
 
 // handleTunnelRequest serves one request received inside a CONNECT tunnel.
 func handleTunnelRequest(w http.ResponseWriter, r *http.Request) {
-	target, _ := r.Context().Value(tunnelTargetKey{}).(string)
+	c := clientConnOf(r)
+	c.served.Store(true)
 	u := *r.URL
 	u.Scheme = "http"
 	if r.TLS != nil {
 		u.Scheme = "https"
 	}
-	u.Host = target
+	u.Host = c.target
 	r.URL = &u
 
 	if isWebSocketUpgrade(r) {
@@ -464,7 +669,19 @@ func handleTunnelRequest(w http.ResponseWriter, r *http.Request) {
 		// an insecure gRPC server does not speak HTTP/1.1 at all.
 		client = h2cClient
 	}
+	if name := upstreamName(c, &u); name != "" {
+		client = sniClient(c.target, name)
+	}
 	forwardRequest(w, r, client, true)
+}
+
+// upstreamName is the TLS server name to use upstream when the client asked
+// for one other than the host it connected to, or "".
+func upstreamName(c *clientConn, u *url.URL) string {
+	if c == nil || c.sni == "" || u.Scheme != "https" || strings.EqualFold(c.sni, u.Hostname()) {
+		return ""
+	}
+	return c.sni
 }
 
 // connListener is a net.Listener fed by hand, so an http.Server can serve
@@ -512,9 +729,9 @@ func (tunnelAddr) String() string  { return "connect-tunnel" }
 
 // dialUpstream opens a raw connection to hostport for a WebSocket splice,
 // through the upstream proxy when one applies.
-func dialUpstream(hostport, serverName string, useTLS bool) (net.Conn, error) {
+func dialUpstream(ctx context.Context, hostport, serverName string, useTLS bool) (net.Conn, error) {
 	if useTLS {
-		return dialUpstreamTLS(hostport, serverName)
+		return dialUpstreamTLS(ctx, hostport, serverName)
 	}
 	d := &net.Dialer{Timeout: upstreamDialTimeout}
 	p, err := upstreamProxyFor(&url.URL{Scheme: "http", Host: hostport})
@@ -522,7 +739,7 @@ func dialUpstream(hostport, serverName string, useTLS bool) (net.Conn, error) {
 		return nil, err
 	}
 	if p == nil {
-		return d.Dial("tcp", hostport)
+		return d.DialContext(ctx, "tcp", hostport)
 	}
-	return dialProxyTunnel(d, p, hostport)
+	return dialProxyTunnel(ctx, d, p, hostport)
 }

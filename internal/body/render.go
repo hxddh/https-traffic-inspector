@@ -16,13 +16,20 @@ type Rendered struct {
 	Size            int64  `json:"size"` // bytes on the wire
 	ContentType     string `json:"content_type,omitempty"`
 	ContentEncoding string `json:"content_encoding,omitempty"`
+	// DecodedSize is the size once Content-Encoding is removed, when there
+	// was one and the whole body was captured.
+	DecodedSize int64 `json:"decoded_size,omitempty"`
+	// Flow says how the body arrived, when that took a noticeable time.
+	Flow *Flow `json:"flow,omitempty"`
 
 	JSON   any           `json:"json,omitempty"`
 	Text   *string       `json:"text,omitempty"`
 	GRPC   []GRPCMessage `json:"grpc,omitempty"`
 	Stream *StreamInfo   `json:"stream,omitempty"`
 	Parts  []Part        `json:"parts,omitempty"`
-	Binary bool          `json:"binary,omitempty"`
+	// LLM describes a JSON body that is a language model's response.
+	LLM    *LLMInfo `json:"llm,omitempty"`
+	Binary bool     `json:"binary,omitempty"`
 
 	// Truncated means the rendering is shortened -- by the output budget, or
 	// because only part of the body was captured.
@@ -39,6 +46,20 @@ type Rendered struct {
 	SoftErrorKind string `json:"-"`
 	SoftErrorHint string `json:"-"`
 	GraphQLOp     string `json:"-"`
+	RPCMethod     string `json:"-"`
+}
+
+// Flow describes a body's transfer: its rate, and its longest pause.
+type Flow struct {
+	BytesPerSec float64 `json:"bytes_per_sec,omitempty"`
+	// MaxGapMs is the longest wait for more of the body, GapAt how many
+	// bytes had arrived by then (and GapEvent how many whole events of an
+	// SSE stream), and GapBy which side was waited for: "upstream" or
+	// "client".
+	MaxGapMs float64 `json:"max_gap_ms,omitempty"`
+	GapAt    int64   `json:"gap_at"`
+	GapEvent int     `json:"gap_event,omitempty"`
+	GapBy    string  `json:"gap_by,omitempty"`
 }
 
 // Raw is a body's wire bytes: UTF-8 text verbatim, anything else base64.
@@ -66,17 +87,21 @@ func (r *Raw) Bytes() ([]byte, error) {
 
 // GRPCMessage is one message of a gRPC body, decoded without a schema.
 type GRPCMessage struct {
-	Size       int    `json:"size"`
-	Compressed bool   `json:"compressed,omitempty"`
-	Fields     Object `json:"fields,omitempty"`
+	Size       int  `json:"size"`
+	Compressed bool `json:"compressed,omitempty"`
+	// DecodedSize is a compressed message's size once decompressed.
+	DecodedSize int    `json:"decoded_size,omitempty"`
+	Fields      Object `json:"fields,omitempty"`
 	// Undecoded is set when the message could not be read as protobuf.
 	Undecoded bool `json:"undecoded,omitempty"`
 }
 
 // DecodeGRPC splits a gRPC body into its length-prefixed messages and decodes
-// each one. It reports whether the body ended partway through a message.
-func DecodeGRPC(raw []byte) ([]GRPCMessage, bool) {
+// each one. encoding is the call's grpc-encoding, which compressed messages
+// use. It reports whether the body ended partway through a message.
+func DecodeGRPC(raw []byte, encoding string) ([]GRPCMessage, bool) {
 	var out []GRPCMessage
+	room := MaxDecompressed // for all messages together
 	for len(raw) > 0 {
 		if len(raw) < 5 {
 			return out, true
@@ -91,8 +116,16 @@ func DecodeGRPC(raw []byte) ([]GRPCMessage, bool) {
 		payload := raw[5 : 5+n]
 		raw = raw[5+n:]
 		if m.Compressed {
-			m.Undecoded = true
-		} else if f, err := DecodeProtobuf(payload); err == nil {
+			res, err := DecompressLimit(encoding, payload, room)
+			if err != nil || res.Truncated || len(SplitEncodings(encoding)) == 0 {
+				m.Undecoded = true
+				out = append(out, m)
+				continue
+			}
+			payload, m.DecodedSize = res.Data, len(res.Data)
+			room -= len(res.Data)
+		}
+		if f, err := DecodeProtobuf(payload); err == nil {
 			m.Fields = f
 		} else {
 			m.Undecoded = true
@@ -145,11 +178,14 @@ func Render(h http.Header, raw []byte, rawTruncated bool, size int64, budget int
 			return r, ""
 		}
 		data, truncated = res.Data, truncated || res.Truncated
+		if !truncated {
+			r.DecodedSize = int64(len(data))
+		}
 	}
 
 	switch {
 	case IsGRPC(ct):
-		msgs, partial := DecodeGRPC(data)
+		msgs, partial := DecodeGRPC(data, h.Get("Grpc-Encoding"))
 		r.GRPC = msgs
 		r.Truncated = truncated || partial
 		// Keep the rendering within budget: drop messages past it, then
@@ -198,6 +234,8 @@ func Render(h http.Header, raw []byte, rawTruncated bool, size int64, budget int
 			hint := ErrorHint(v)
 			r.SoftErrorKind, r.SoftErrorHint = SoftErrorHint(v)
 			r.GraphQLOp = GraphQLOperation(v)
+			r.RPCMethod = RPCMethod(v)
+			r.LLM = ExtractLLM(v, budget)
 			v, cut := TruncateJSON(v, budget)
 			r.JSON, r.Truncated = v, cut
 			return r, hint

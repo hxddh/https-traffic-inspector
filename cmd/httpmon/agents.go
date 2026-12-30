@@ -49,12 +49,15 @@ Recommended invocation
       ! #1 → #2 redirect dropped Authorization header
   - --fail-on makes the exit code meaningful: 3 when the command exited 0
     but a matching exchange happened ("app_error" catches HTTP-200 errors in
-    SSE streams, GraphQL, JSON-RPC and gRPC; "incomplete" catches requests
-    still open when the command exits).
+    SSE streams, GraphQL, JSON-RPC and gRPC; "cut" catches bodies that broke
+    off partway; "incomplete" catches requests still open when the command
+    exits). A command killed by signal N exits 128+N, as in a shell.
 
 Expanding details & one-shot diagnosis (from the session)
   httpmon query run1 --diagnose               # failures, soft errors, bottlenecks, causal insights
   httpmon query run1 --status 5xx,error,app_error
+  httpmon query run1 --status cut             # bodies that broke off partway
+  httpmon query run1 --trace 4bf92f35…        # by trace, span or request id
   httpmon query run1 --grep 'order_id.*42'    # search URLs, headers, streams, parts, bodies
   httpmon query run1 --id 10                  # full X-ray: timings, TLS/conn, JWT/CORS, body
   httpmon query run1 --id 10 --body response  # decoded body, untruncated
@@ -166,6 +169,21 @@ var exchangeSchema = `{
       "properties": {
         "id": {"type": "integer"},
         "reused": {"type": "boolean"},
+        "idle_ms": {"type": "number", "description": "How long a reused connection had been idle."},
+        "attempts": {
+          "type": "array",
+          "description": "The addresses dialled, when more than one was tried. Attempts can overlap.",
+          "items": {
+            "type": "object",
+            "required": ["addr", "start_ms", "ms"],
+            "properties": {
+              "addr": {"type": "string"},
+              "start_ms": {"type": "number", "description": "After the first attempt started."},
+              "ms": {"type": "number"},
+              "error": {"type": "string", "description": "Failure kind, or \"abandoned\" when another address connected first; absent for the one used."}
+            }
+          }
+        },
         "remote_addr": {"type": "string"},
         "alpn": {"type": "string"},
         "tls_version": {"type": "string"},
@@ -188,7 +206,26 @@ var exchangeSchema = `{
         }
       }
     },
+    "client": {
+      "type": "object",
+      "description": "The client connection the request arrived on. Requests with the same conn_id came from one process.",
+      "required": ["conn_id"],
+      "properties": {
+        "conn_id": {"type": "integer"},
+        "addr": {"type": "string"},
+        "tls_name": {"type": "string", "description": "Server name asked for in the TLS handshake, when it differs from the host connected to."}
+      }
+    },
     "request": {"$ref": "#/$defs/message"},
+    "informational": {
+      "type": "array",
+      "description": "1xx responses (103 Early Hints, 100 Continue) that preceded the response.",
+      "items": {
+        "type": "object",
+        "required": ["status", "at_ms"],
+        "properties": {"status": {"type": "integer"}, "at_ms": {"type": "number"}, "headers": {"$ref": "#/$defs/headers"}}
+      }
+    },
     "response": {"$ref": "#/$defs/message"},
     "error": {
       "type": "object",
@@ -224,12 +261,14 @@ var exchangeSchema = `{
       "properties": {
         "target": {"type": "string"},
         "bytes_up": {"type": "integer"},
-        "bytes_down": {"type": "integer"}
+        "bytes_down": {"type": "integer"},
+        "open": {"type": "boolean", "description": "Still open when the run ended; the counts are as of then."},
+        "unused": {"type": "boolean", "description": "The client completed its TLS handshake with httpmon and closed without a request."}
       }
     },
     "meta": {
       "type": "object",
-      "description": "Non-secret semantic metadata (JWT expiry/claims, SigV4 region, rate limits, cache, CORS, GraphQL operation).",
+      "description": "Non-secret semantic metadata (JWT expiry/claims, SigV4 region, rate limits, caching, cookies, CORS, trace ids, GraphQL and JSON-RPC operation).",
       "properties": {
         "auth": {
           "type": "object",
@@ -265,6 +304,30 @@ var exchangeSchema = `{
           }
         },
         "graphql_op": {"type": "string"},
+        "rpc_method": {"type": "string", "description": "JSON-RPC method, with the tool or prompt name for MCP: \"tools/call search\"."},
+        "trace": {
+          "type": "object",
+          "description": "Ids that find the request in the server's logs and traces (query --trace ID).",
+          "properties": {"trace_id": {"type": "string"}, "span_id": {"type": "string"}, "request_id": {"type": "string"}}
+        },
+        "cache_policy": {
+          "type": "object",
+          "description": "Whether a GET or HEAD response may be cached, and why.",
+          "properties": {"control": {"type": "string"}, "validator": {"type": "string"}, "verdict": {"type": "string"}}
+        },
+        "cookies": {
+          "type": "array",
+          "description": "Cookies the response set, without their values.",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": {"type": "string"}, "domain": {"type": "string"}, "path": {"type": "string"}, "same_site": {"type": "string"},
+              "secure": {"type": "boolean"}, "http_only": {"type": "boolean"}, "expires": {"type": "string"},
+              "problem": {"type": "string", "description": "Why a browser would reject it."}
+            }
+          }
+        },
         "server_timing": {
           "type": "array",
           "description": "The server's own timing breakdown, from the Server-Timing response header.",
@@ -290,6 +353,20 @@ var exchangeSchema = `{
     "rule": {"type": "string", "description": "Mock, fault, map or header rules that touched this exchange."}
   },
   "$defs": {
+    "usage": {
+      "type": "object",
+      "description": "Token counts: input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens.",
+      "additionalProperties": {"type": "integer"}
+    },
+    "toolInputs": {
+      "type": "array",
+      "description": "Every tool call with its arguments, the JSON text the model produced.",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {"name": {"type": "string"}, "id": {"type": "string"}, "arguments": {"type": "string"}}
+      }
+    },
     "headers": {
       "type": "object",
       "additionalProperties": {"type": "array", "items": {"type": "string"}}
@@ -324,6 +401,31 @@ var exchangeSchema = `{
         "size": {"type": "integer", "description": "Bytes on the wire."},
         "content_type": {"type": "string"},
         "content_encoding": {"type": "string"},
+        "decoded_size": {"type": "integer", "description": "Bytes once content_encoding is removed."},
+        "flow": {
+          "type": "object",
+          "description": "How the body arrived, when it took 100 ms or more.",
+          "properties": {
+            "bytes_per_sec": {"type": "number"},
+            "max_gap_ms": {"type": "number", "description": "The longest pause in the body."},
+            "gap_at": {"type": "integer", "description": "Bytes that had arrived before that pause."},
+            "gap_event": {"type": "integer", "description": "Whole SSE events that had arrived before it."},
+            "gap_by": {"enum": ["upstream", "client"], "description": "The side that was waited for."}
+          }
+        },
+        "llm": {
+          "type": "object",
+          "description": "A complete (not streamed) language model response, beside the json it was read from.",
+          "properties": {
+            "model": {"type": "string"},
+            "assembled": {"type": "string"},
+            "reasoning": {"type": "string"},
+            "tool_calls": {"type": "array", "items": {"type": "string"}},
+            "tool_inputs": {"$ref": "#/$defs/toolInputs"},
+            "stop_reason": {"type": "string"},
+            "usage": {"$ref": "#/$defs/usage"}
+          }
+        },
         "json": {"description": "The body as a JSON value; shortened by structure when truncated, always valid JSON."},
         "text": {"type": "string"},
         "grpc": {
@@ -333,6 +435,7 @@ var exchangeSchema = `{
             "properties": {
               "size": {"type": "integer"},
               "compressed": {"type": "boolean"},
+              "decoded_size": {"type": "integer"},
               "fields": {"type": "object", "description": "Decoded without a schema: keys are field numbers."},
               "undecoded": {"type": "boolean"}
             }
@@ -347,9 +450,12 @@ var exchangeSchema = `{
             "ttft_ms": {"type": "number"},
             "model": {"type": "string"},
             "assembled": {"type": "string"},
-            "tool_calls": {"type": "array", "items": {"type": "string"}},
+            "reasoning": {"type": "string"},
+            "tool_calls": {"type": "array", "items": {"type": "string"}, "description": "Distinct tool names."},
+            "tool_inputs": {"$ref": "#/$defs/toolInputs"},
+            "tokens_per_sec": {"type": "number", "description": "Output tokens over the time from the first byte to the last."},
             "stop_reason": {"type": "string"},
-            "usage": {"type": "object", "additionalProperties": {"type": "integer"}},
+            "usage": {"$ref": "#/$defs/usage"},
             "error": {"type": "string"},
             "head": {"type": "array"},
             "tail": {"type": "array"},

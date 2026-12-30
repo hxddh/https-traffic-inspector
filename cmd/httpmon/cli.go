@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"time"
 )
 
 // subcommands are reserved first arguments. Anything else is a command to
@@ -109,6 +110,7 @@ const exitFailOn = 3
 // finishRun reports the end of the run and settles the exit code: the
 // command's own failure first, then --fail-on.
 func finishRun(exitCode int) int {
+	finishTunnels()
 	pending := unfinishedExchanges()
 	for _, p := range pending {
 		currentSink().incomplete(p)
@@ -162,6 +164,9 @@ func cmdReplay(args []string) int {
 	out.register(fs)
 	target := fs.String("target", "", "replace the scheme and host of every URL (e.g. https://staging.example.com)")
 	delay := fs.Duration("delay", 0, "pause between replayed requests")
+	timeout := fs.Duration("timeout", 2*time.Minute, "most time one replayed request may take, its response body included; 0 means no limit")
+	clientCert := fs.String("client-cert", "", "PEM certificate to present to servers that ask for one (mutual TLS)")
+	clientKey := fs.String("client-key", "", "PEM private key for --client-cert (default: in the same file)")
 	failOnDiff := fs.Bool("fail-on-diff", false, "exit 2 if any response differs from the recording")
 	format := fs.String("format", "text", "output format: text | json")
 	insecure := fs.Bool("insecure-upstream", false, "skip TLS certificate verification")
@@ -184,6 +189,10 @@ func cmdReplay(args []string) int {
 		fmt.Fprintf(os.Stderr, "httpmon replay: %v\n", err)
 		return 1
 	}
+	if err := loadClientCert(*clientCert, *clientKey); err != nil {
+		fmt.Fprintf(os.Stderr, "httpmon replay: %v\n", err)
+		return 1
+	}
 	if err := applyUpstream(*insecure, *proxy); err != nil {
 		fmt.Fprintf(os.Stderr, "httpmon replay: %v\n", err)
 		return 1
@@ -200,7 +209,7 @@ func cmdReplay(args []string) int {
 		fmt.Fprintf(os.Stderr, "httpmon replay: %v\n", err)
 		return 1
 	}
-	return replayFile(pos[0], *target, *delay, *failOnDiff)
+	return replayFile(pos[0], *target, *delay, *timeout, *failOnDiff)
 }
 
 // ---- ca ----
