@@ -20,6 +20,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        go: ["1.26.x"]
+        include:
+          # The next release of Go changes what the standard library does with
+          # HTTP and JSON; find out before the release builds move to it.
+          - { os: ubuntu-latest, go: "1.27.x" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,16 +33,16 @@ jobs:
           # The newest 1.26 patch release, not go.mod's minimum: release
           # binaries embed the standard library's TLS and HTTP code, so they
           # should carry its latest security fixes.
-          go-version: "1.26.x"
+          go-version: ${{ matrix.go }}
           check-latest: true
           cache: true
       - run: go vet ./...
       - run: go test -race -count=1 -timeout 300s "-coverprofile=coverage.out" ./...
       - name: Coverage summary
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.go == '1.26.x'
         run: go tool cover -func=coverage.out | tail -1
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.go == '1.26.x'
         with:
           name: coverage
           path: coverage.out
@@ -95,6 +100,23 @@ jobs:
           mkdir -p dist && cp mirror/httpmon-linux-amd64 dist/
           docker build --build-arg TARGETARCH=amd64 -t httpmon:ci .
           docker run --rm httpmon:ci --version
+      - name: Container keeps its state in a named volume
+        run: |
+          docker run --rm -v httpmon-ci:/home/nonroot/.config/httpmon httpmon:ci ca | tee first
+          docker run --rm -v httpmon-ci:/home/nonroot/.config/httpmon httpmon:ci ca | tee second
+          grep -q "^Created" first
+          grep -q "^Using" second
+
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   lint:
     runs-on: ubuntu-latest
